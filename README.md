@@ -213,3 +213,7 @@ uv run ruff check .
 - `.env`、`logs/`、`data/`（顔の特徴量）、`backups/` は公開しないこと（`.gitignore` 済み）。
 - 常時マイク・カメラを使い、発話内容が Soniox（STT）・Claude・AI Gateway（TTS）へ送信されます。同居人・来客がいる環境では事前に周知してください。
 - 裏エージェントが触れる追加ディレクトリは `CLAUDE_ADD_DIRS` で明示したものだけです（既定は空）。範囲は必要最小限に絞ってください。
+
+## License
+
+MIT License（LICENSE ファイルを参照）
