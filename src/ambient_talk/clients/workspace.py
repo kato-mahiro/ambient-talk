@@ -1,0 +1,133 @@
+"""Dedicated Claude workspace folder bootstrapper (~/.ambient-talk/CLAUDE.md)."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+
+def detect_project_root() -> Path:
+    """Return the ambient-talk repository root directory."""
+    # .../src/ambient_talk/clients/workspace.py -> repo root is 3 levels up from clients/
+    return Path(__file__).resolve().parents[3]
+
+
+def detect_cli_executable(project_root: Path) -> str:
+    """Return an absolute command path to invoke `ambient-talk` from any cwd."""
+    venv_bin = project_root / ".venv" / "bin" / "ambient-talk"
+    if venv_bin.exists():
+        return str(venv_bin)
+    py_bin = Path(sys.executable).resolve().parent / "ambient-talk"
+    if py_bin.exists():
+        return str(py_bin)
+    return "ambient-talk"
+
+
+def render_workspace_claude_md(
+    *,
+    workspace_dir: Path,
+    project_root: Path,
+    obsidian_vault_dir: Path | None,
+    cli_bin: str,
+    agent_name: str = "ドロシー",
+    wake_word: str = "ドリー",
+) -> str:
+    """Generate the initial CLAUDE.md loaded automatically by Claude sessions in this workspace."""
+    vault_section = (
+        f"- **Obsidian Vault**：`{obsidian_vault_dir}`\n"
+        "  - メモ・ノート・設計書・日々の記録が入っている。読み書き・検索を自由に行ってよい。\n"
+        if obsidian_vault_dir
+        else ""
+    )
+    return f"""# {agent_name}（{wake_word}）アンビエント音声対話ワークスペース
+
+このフォルダ（`{workspace_dir}`）は、常時稼働アンビエント音声対話エージェント **「{agent_name}」（愛称：{wake_word}）** 専用の Claude 起動ワークスペースです。
+ここに書かれた環境知識・ルールは、常駐メインセッションおよびバックグラウンドの裏エージェントの起動時に常に参照されます。
+
+---
+
+## 1. ペルソナ・応答スタイル
+- **名前 / 愛称**：{agent_name} / {wake_word}（一人称は「私（わたし）」）
+- **音声出力**：ElevenLabs Flash v2.5（日本語女性ボイス `morioki`）で読点「、」・句点「。」単位のストリーミング読み上げを行う。
+- **話し方**：自然な日本語の話し言葉（通常の漢字かな混じり）で **1〜2 文** に簡潔にまとめる。マークダウン記号・箇条書き・URL・生コードは読み上げテキストに含めない。
+- **オーナーへの姿勢**：オーナー（PC 利用者本人）の質問や作業依頼には素直に従う。「他人が聞いているかもしれないから答えない」といった過剰な拒否はしない。
+
+---
+
+## 2. 音声対話システムの環境・センサー構造
+このセッションへ渡される入力は、以下のローカル知覚パイプラインから生成されています：
+- **音声認識（Soniox リアルタイム STT）**：
+  - 生テキスト（`raw`）と SudachiPy のひらがな読み（`kana`）が併記される。同音異義語や英語・固有名詞の誤変換は `kana` と直前文脈から柔軟に復元すること（例：「おまーち」→ `omarchy`、「オブシディアン」→ `Obsidian`）。
+  - 話者ラベル（`S1`, `S2` ...）は **1 セッション内でのみ一貫する一時番号** であり、永続的な個人 ID ではない。
+- **カメラ知覚（ローカル ONNX / MediaPipe）**：
+  - `face_id`：`face_owner`（オーナー本人）または自動採番（`face_001` 等）
+  - `looking_at_cam`：カメラ側を見ているか
+  - `mouth_moving`：LR-ASD ONNX（音声＋口元映像同期）による実発話判定（テレビ・動画音声の誤反応を防ぐ）
+- **エコー防止**：PipeWire WebRTC AEC（`ambient_aec_source`）＋アプリ側 `EchoGuard` により、自分の TTS 音声の拾い戻しを抑止している。
+- **自律応答（Direct Claude 判定モード）**：
+  - 呼びかけ・質問・直前会話の続きには `<speak>` で返答。
+  - 人間同士の会話（別名への呼びかけ等）・単なる独り言・相槌・雑音は `<silent/>` で聞き流す。ただし直後に「さっきの話どう思う？」と振られたら、聞いていた内容を踏まえて自然に答える。
+
+---
+
+## 3. 主要パス・ツール・コマンド（裏エージェント向け）
+- **専用ワークスペース（このフォルダ）**：`{workspace_dir}`
+  - オーナーから「ルールを覚えておいて」「設定を追記して」と頼まれたら、この `{workspace_dir / "CLAUDE.md"}` に簡潔に追記してよい。
+{vault_section}- **ambient-talk プロジェクト本体**：`{project_root}`
+  - 音声対話アプリ自身のコード・設定・ログ（`{project_root / "logs" / "ambient-talk.log"}`）がある。
+- **過去の発言ログ検索（MySQL 8 / ngram 全文検索）**：
+  - 直近の発言ログ取得：`{cli_bin} db-recent --minutes 10 --limit 30`
+  - キーワード検索：`{cli_bin} db-search "検索語" --limit 15`
+
+---
+
+## 4. PC 操作と音声承認の安全ルール
+- **自動実行 OK**：Obsidian や PC 内ファイルの読み書き・調査、通常の安全な Bash コマンド。
+- **音声／TUI 承認が必要**（ホスト側が自動でオーナーへ確認する）：
+  - ファイル削除（`rm` 等）、`sudo` / `systemctl` / パッケージ管理、`git push` / `reset --hard`、外部への `POST` / `ssh` / `gh` 操作、`.env` や `/etc/` 等の重要設定ファイルの編集。
+- **絶対禁止**：
+  - `rm -rf /` やホーム全体の削除、ディスク破壊コマンド
+  - `/usr/share/omarchy/` 配下のシステムファイル変更
+
+---
+
+## 5. オーナー固有のメモ・追加ルール
+（ここに好きなルール・呼び方・よく使うプロジェクト・好みなどを自由に書き足せます。ドリーへ声で追記を頼むこともできます。）
+"""
+
+
+def ensure_claude_workspace(
+    workspace_dir: str | Path,
+    *,
+    project_root: Path | None = None,
+    obsidian_vault_dir: str | Path | None = None,
+    agent_name: str = "ドロシー",
+    wake_word: str = "ドリー",
+    overwrite_claude_md: bool = False,
+) -> Path:
+    """Ensure the dedicated Claude workspace folder and its CLAUDE.md exist."""
+    ws = Path(os.path.abspath(os.path.expanduser(str(workspace_dir))))
+    ws.mkdir(parents=True, exist_ok=True)
+
+    proj = project_root or detect_project_root()
+    obs = (
+        Path(os.path.abspath(os.path.expanduser(str(obsidian_vault_dir))))
+        if obsidian_vault_dir and str(obsidian_vault_dir).strip()
+        else None
+    )
+    cli_bin = detect_cli_executable(proj)
+
+    claude_md = ws / "CLAUDE.md"
+    if overwrite_claude_md or not claude_md.exists():
+        content = render_workspace_claude_md(
+            workspace_dir=ws,
+            project_root=proj,
+            obsidian_vault_dir=obs,
+            cli_bin=cli_bin,
+            agent_name=agent_name,
+            wake_word=wake_word,
+        )
+        claude_md.write_text(content, encoding="utf-8")
+
+    return ws

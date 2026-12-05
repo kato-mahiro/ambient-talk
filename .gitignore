@@ -1,0 +1,27 @@
+# secrets
+.env
+.env.*
+!.env.example
+
+# runtime / personal data
+logs/
+backups/
+data/
+models/
+*.log
+*.sqlite
+*.sqlite3
+*.db
+*.sql.gz
+session.json
+
+# python / tooling
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+faces.json
