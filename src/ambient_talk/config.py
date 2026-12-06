@@ -71,6 +71,11 @@ class Settings(BaseSettings):
     barge_in_on_owner_mouth: bool = True
     # Minimum normalized chars of a partial before it may stop TTS (stop-intent words bypass this).
     barge_in_min_chars: int = 4
+    # Track per-clause TTS playback (done / playing / pending). After a barge-in or <stop_tts/>
+    # the next Claude input gets a one-shot note of what was actually voiced vs. left unsaid.
+    tts_progress_tracking_enabled: bool = True
+    # Interruption notes older than this are dropped instead of being attached.
+    tts_interruption_note_max_age_sec: float = 180.0
     meaningful_log_threshold: float = 0.40
     proactive_threshold: float = 0.70
 

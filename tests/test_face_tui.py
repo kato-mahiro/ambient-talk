@@ -9,7 +9,9 @@ from ambient_talk.tui.face_art import (
     eye_params,
     face_frame,
     mouth_frame,
+    SIZE_PROFILES,
     render_eye,
+    select_size_profile,
     resolve_face_state,
     speaker_color,
     state_from_snapshot,
@@ -127,3 +129,43 @@ def test_speaker_colors_are_distinct():
     assert speaker_color("ai", "ドロシー") != speaker_color("user", "S1")
     assert speaker_color("user", "S1") != speaker_color("user", "S2")
     assert speaker_color("user", "S1") == speaker_color("user", "S1")
+
+
+def test_select_size_profile_tiers():
+    assert select_size_profile(160, 50).name == "large"
+    assert select_size_profile(100, 32).name == "large"
+    assert select_size_profile(99, 40).name == "medium"
+    assert select_size_profile(100, 31).name == "medium"
+    assert select_size_profile(60, 24).name == "medium"
+    assert select_size_profile(60, 20).name == "small"
+    assert select_size_profile(40, 15).name == "small"
+    assert select_size_profile(40, 10).name == "tiny"
+    assert select_size_profile(20, 30).name == "tiny"
+
+
+def test_select_size_profile_extreme_inputs_do_not_raise():
+    for w, h in ((0, 0), (-5, 3), (1, 1), (10000, 10000)):
+        assert select_size_profile(w, h).name in SIZE_PROFILES
+    assert select_size_profile(None, None).name == "tiny"  # type: ignore[arg-type]
+
+
+def test_all_profiles_render_every_state_within_bounds():
+    for prof in SIZE_PROFILES.values():
+        for state in FaceState:
+            for tick in range(100):
+                params = eye_params(state, tick)
+                rows = render_eye(params, w=prof.eye_w, h=prof.eye_h)
+                assert len(rows) == prof.eye_h
+                assert all(len(r) == prof.eye_w for r in rows)
+                frame = face_frame(state, tick, profile=prof)
+                assert len(frame.lines) == prof.eye_h + prof.mouth_rows
+    # open eye keeps a visible pupil even at the smallest sizes
+    for prof in SIZE_PROFILES.values():
+        assert any("P" in r for r in render_eye(EyeParams(), w=prof.eye_w, h=prof.eye_h))
+
+
+def test_render_eye_tolerates_degenerate_sizes():
+    for w, h in ((1, 1), (2, 2), (3, 3), (0, 0)):
+        render_eye(EyeParams(happy=True), w=w, h=h)
+        render_eye(EyeParams(openness=0.0), w=w, h=h)
+        render_eye(EyeParams(), w=w, h=h)

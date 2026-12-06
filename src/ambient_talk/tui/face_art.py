@@ -166,27 +166,37 @@ def eye_params(state: FaceState, tick: int, *, eye_contact: bool = False) -> Eye
 
 
 # Cell codes: " " outside, "B" soft glow ring, "W" glow fill, "P" round dark pupil, "S" shine, "L" line
-def render_eye(p: EyeParams, *, mirror: bool = False) -> list[str]:
-    """Round, friendly monitor-style eye: glowing disc + big round dark pupil + two sparkles."""
-    cx, cy = (EYE_W - 1) / 2, (EYE_H - 1) / 2
-    rx, ry = EYE_W / 2, EYE_H / 2
-    grid = [[" "] * EYE_W for _ in range(EYE_H)]
+def render_eye(p: EyeParams, *, mirror: bool = False, w: int = EYE_W, h: int = EYE_H) -> list[str]:
+    """Round, friendly monitor-style eye: glowing disc + big round dark pupil + two sparkles.
+
+    `w`/`h` select the pixel size (see `SIZE_PROFILES`); all proportions scale with them.
+    """
+    w, h = max(3, int(w)), max(3, int(h))
+    cx, cy = (w - 1) / 2, (h - 1) / 2
+    rx, ry = w / 2, h / 2
+    sx_k, sy_k = w / EYE_W, h / EYE_H
+    grid = [[" "] * w for _ in range(h)]
+    margin = 2 if w >= 11 else (1 if w >= 5 else 0)
+
+    def put(x: int, y: int, c: str) -> None:
+        if 0 <= y < h and 0 <= x < w:
+            grid[y][x] = c
 
     if p.happy:
         # gentle ^ arch (thick, rounded)
-        for x in range(2, EYE_W - 2):
+        for x in range(margin, w - margin):
             off = abs(x - cx) / rx
-            y = int(round(cy - 1 + (off**2) * 3))
-            grid[y][x] = "L"
-            if y + 1 < EYE_H and off < 0.8:
-                grid[y + 1][x] = "L"
+            y = int(round(cy - 1 * sy_k + (off**2) * 3 * sy_k))
+            put(x, y, "L")
+            if h >= 5 and off < 0.8:
+                put(x, y + 1, "L")
         return ["".join(r) for r in grid]
 
     if p.openness <= 0.15:
         # relaxed closed eye: soft downward smile curve (u shape), never a hard slit
-        for x in range(2, EYE_W - 2):
+        for x in range(margin, w - margin):
             off = abs(x - cx) / rx
-            grid[int(round(cy - 1 + (1 - off**2) * 1.6))][x] = "L"
+            put(x, int(round(cy - 1 * sy_k + (1 - off**2) * 1.6 * sy_k)), "L")
         return ["".join(r) for r in grid]
 
     # keep eyes round: never squash below ~55% so half-blinks look sleepy-cute, not glaring
@@ -195,14 +205,15 @@ def render_eye(p: EyeParams, *, mirror: bool = False) -> list[str]:
     def inside(x: int, y: int) -> bool:
         return ((x - cx) / rx) ** 2 + ((y - cy) / ry_eff) ** 2 <= 1.0
 
-    px = cx + p.pupil_dx * 0.8
-    py = cy + p.pupil_dy
-    prx, pry = 4.6 * p.pupil_scale, 2.5 * p.pupil_scale
-    for y in range(EYE_H):
-        for x in range(EYE_W):
+    ring = h >= 5 and w >= 9  # tiny eyes have no room for a separate glow ring
+    px = cx + p.pupil_dx * 0.8 * sx_k
+    py = cy + p.pupil_dy * sy_k
+    prx, pry = max(1.0, 4.6 * sx_k) * p.pupil_scale, max(0.8, 2.5 * sy_k) * p.pupil_scale
+    for y in range(h):
+        for x in range(w):
             if not inside(x, y):
                 continue
-            border = not all(
+            border = ring and not all(
                 inside(nx, ny) for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1))
             )
             if border:
@@ -211,11 +222,56 @@ def render_eye(p: EyeParams, *, mirror: bool = False) -> list[str]:
                 grid[y][x] = "P"
             else:
                 grid[y][x] = "W"
-    # sparkles: big one upper-left, small one lower-right of the pupil
-    for sx, sy in ((int(round(px - prx / 2)), int(round(py - pry / 2))), (int(round(px + prx / 2)), int(round(py + pry / 2)))):
-        if 0 <= sy < EYE_H and 0 <= sx < EYE_W and grid[sy][sx] == "P":
-            grid[sy][sx] = "S"
+    # sparkles: big one upper-left, small one lower-right of the pupil (only when there is room)
+    if h >= 5:
+        for sx, sy in ((int(round(px - prx / 2)), int(round(py - pry / 2))), (int(round(px + prx / 2)), int(round(py + pry / 2)))):
+            if 0 <= sy < h and 0 <= sx < w and grid[sy][sx] == "P":
+                grid[sy][sx] = "S"
     return ["".join(r) for r in grid]
+
+
+# --------------------------------------------------------------------------------------------
+# Terminal-size responsive layout
+# --------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SizeProfile:
+    name: str
+    eye_w: int
+    eye_h: int
+    gap: int  # columns between the two eyes
+    mouth_rows: int  # 0, 1 or 2 mouth rows kept (bottom rows win)
+    side_panels: bool  # camera / subagent side columns
+    orbit: bool  # subagent orbit line above the eyes
+    face_height: int  # CSS height of the whole face row (including border)
+    bordered: bool  # monitor frame around the face
+    live_stt: bool
+    chat_compact: bool  # no blank separator lines / timestamps in chat
+    chat_messages: int  # how many recent messages to render
+
+
+SIZE_PROFILES: dict[str, SizeProfile] = {
+    "large": SizeProfile("large", EYE_W, EYE_H, 6, 2, True, True, 17, True, True, False, 60),
+    "medium": SizeProfile("medium", 11, 5, 4, 2, False, True, 12, True, True, False, 30),
+    "small": SizeProfile("small", 7, 3, 2, 1, False, False, 6, False, False, True, 12),
+    "tiny": SizeProfile("tiny", 5, 3, 1, 0, False, False, 5, False, False, True, 6),
+}
+
+
+def select_size_profile(width: int, height: int) -> SizeProfile:
+    """Pick a layout profile for the terminal size. Never raises; non-positive sizes -> tiny."""
+    try:
+        width, height = int(width), int(height)
+    except (TypeError, ValueError):
+        return SIZE_PROFILES["tiny"]
+    if width >= 100 and height >= 32:
+        return SIZE_PROFILES["large"]
+    if width >= 44 and height >= 24:
+        return SIZE_PROFILES["medium"]
+    if width >= 24 and height >= 14:
+        return SIZE_PROFILES["small"]
+    return SIZE_PROFILES["tiny"]
 
 
 MOUTH_FRAMES: dict[str, list[list[str]]] = {
@@ -306,16 +362,27 @@ def _colorize(row: str, accent: str, pupil: str) -> str:
     return "".join(out)
 
 
-def face_frame(state: FaceState, tick: int, *, eye_contact: bool = False, gap: int = 6) -> FaceFrame:
+def face_frame(
+    state: FaceState,
+    tick: int,
+    *,
+    eye_contact: bool = False,
+    gap: int | None = None,
+    profile: SizeProfile | None = None,
+) -> FaceFrame:
+    prof = profile or SIZE_PROFILES["large"]
+    gap = prof.gap if gap is None else gap
     accent, pupil = STATE_COLORS[state]
     if state == FaceState.APPROVAL and tick % 4 >= 2:
         accent = "#f85149"  # flash red/yellow
     params = eye_params(state, tick, eye_contact=eye_contact)
-    left = render_eye(params)
-    right = render_eye(params, mirror=True)
+    left = render_eye(params, w=prof.eye_w, h=prof.eye_h)
+    right = render_eye(params, mirror=True, w=prof.eye_w, h=prof.eye_h)
     lines = [_colorize(left_row, accent, pupil) + " " * gap + _colorize(right_row, accent, pupil) for left_row, right_row in zip(left, right)]
-    total_w = EYE_W * 2 + gap
-    for m in mouth_frame(state, tick):
+    total_w = prof.eye_w * 2 + gap
+    mouth = mouth_frame(state, tick)
+    mouth = mouth[len(mouth) - prof.mouth_rows :] if prof.mouth_rows else []
+    for m in mouth:
         pad = max(0, (total_w - len(m)) // 2)
         lines.append(" " * pad + f"[{accent}]{m}[/]" + " " * pad)
     return FaceFrame(state=state, lines=lines, deco=deco_line(state, tick), label=STATE_LABELS[state])

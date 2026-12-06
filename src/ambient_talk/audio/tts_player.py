@@ -91,6 +91,114 @@ def normalize_pcm(
     return (x * gain).astype(np.float32)
 
 
+class SpeechSegment:
+    """One TTS clause and how much of it actually reached the speaker."""
+
+    __slots__ = ("text", "gen", "status", "played_frac")
+
+    def __init__(self, text: str, gen: int) -> None:
+        self.text = text
+        self.gen = gen
+        self.status = "pending"  # pending -> playing -> done
+        self.played_frac = 0.0
+
+
+class SpeechInterruption:
+    """Snapshot of an utterance cut off mid-way: what was voiced vs. left unsaid."""
+
+    def __init__(self, spoken: str, partial: str, partial_frac: float, unspoken: str) -> None:
+        self.spoken = spoken
+        self.partial = partial
+        self.partial_frac = partial_frac
+        self.unspoken = unspoken
+        self.created_at = time.monotonic()
+
+    @property
+    def spoken_text(self) -> str:
+        """Text actually heard, including the voiced head of the partially played clause."""
+        head = ""
+        if self.partial:
+            n = int(len(self.partial) * max(0.0, min(1.0, self.partial_frac)))
+            head = self.partial[:n]
+        return f"{self.spoken}{head}"
+
+    @property
+    def remaining_text(self) -> str:
+        tail = ""
+        if self.partial:
+            n = int(len(self.partial) * max(0.0, min(1.0, self.partial_frac)))
+            tail = self.partial[n:]
+        return f"{tail}{self.unspoken}"
+
+    def to_prompt_note(self, *, max_chars: int = 120) -> str:
+        def _clip(s: str) -> str:
+            s = s.strip()
+            return s if len(s) <= max_chars else s[: max_chars - 1] + "…"
+
+        age = max(0, int(time.monotonic() - self.created_at))
+        spoken = _clip(self.spoken_text) or "（まだ何も話していない）"
+        remaining = _clip(self.remaining_text)
+        return (
+            f"【前回のあなたの発話は割り込みで中断されました（{age}秒前）】\n"
+            f"  実際に声に出した部分: {spoken}\n"
+            f"  言えなかった残り: {remaining}\n"
+            "  ※残りは自動では読み直していません。今の話に必要なときだけ、要点を自然に言い直してください（同じ文をそのまま繰り返さない）。\n"
+        )
+
+
+class SpeechProgressTracker:
+    """Records per-clause playback state (pending / playing / done) for the current utterance."""
+
+    def __init__(self, *, idle_reset_sec: float = 5.0) -> None:
+        self._segments: list[SpeechSegment] = []
+        self._idle_reset_sec = idle_reset_sec
+        self._last_event = 0.0
+
+    @property
+    def segments(self) -> list[SpeechSegment]:
+        return list(self._segments)
+
+    def add(self, text: str, gen: int) -> SpeechSegment:
+        now = time.monotonic()
+        # A new reply after a quiet gap starts a fresh utterance record.
+        if self._segments and (now - self._last_event) > self._idle_reset_sec and all(
+            s.status == "done" for s in self._segments
+        ):
+            self._segments.clear()
+        seg = SpeechSegment(text, gen)
+        self._segments.append(seg)
+        self._last_event = now
+        return seg
+
+    def mark_playing(self, seg: SpeechSegment) -> None:
+        seg.status = "playing"
+        seg.played_frac = 0.0
+        self._last_event = time.monotonic()
+
+    def mark_done(self, seg: SpeechSegment) -> None:
+        seg.status = "done"
+        seg.played_frac = 1.0
+        self._last_event = time.monotonic()
+
+    def interrupt(self, gen: int) -> SpeechInterruption | None:
+        """Snapshot and clear the current utterance; None when nothing was left unsaid."""
+        segs = [s for s in self._segments if s.gen == gen]
+        self._segments.clear()
+        if not segs or all(s.status == "done" for s in segs):
+            return None
+        spoken = "".join(s.text for s in segs if s.status == "done")
+        playing = next((s for s in segs if s.status == "playing"), None)
+        unspoken = "".join(s.text for s in segs if s.status == "pending")
+        if playing is None and not unspoken:
+            return None
+        return SpeechInterruption(
+            spoken=spoken,
+            partial=playing.text if playing else "",
+            partial_frac=playing.played_frac if playing else 0.0,
+            unspoken=unspoken,
+        )
+
+
 class TtsPlayer:
     """Prefetches TTS synthesis in parallel with playback; supports ducking and instant stop."""
 
@@ -101,14 +209,20 @@ class TtsPlayer:
         on_play_start: Callable[[str], None] | None = None,
         on_synth_done: Callable[[str, float, float], None] | None = None,
         normalize: bool = True,
+        track_progress: bool = True,
     ) -> None:
         self._normalize = normalize
+        self._track_progress = track_progress
+        self.progress = SpeechProgressTracker()
+        self._play_frac = 0.0
         self.client = client
         self._on_play_start = on_play_start
         self._on_synth_done = on_synth_done
         self.available: bool = False
-        self._text_queue: asyncio.Queue[tuple[int, str]] = asyncio.Queue()
-        self._audio_queue: asyncio.Queue[tuple[int, str, np.ndarray, int]] = asyncio.Queue(maxsize=4)
+        self._text_queue: asyncio.Queue[tuple[int, str, SpeechSegment | None]] = asyncio.Queue()
+        self._audio_queue: asyncio.Queue[
+            tuple[int, str, np.ndarray, int, SpeechSegment | None]
+        ] = asyncio.Queue(maxsize=4)
         self._synth_task: asyncio.Task[None] | None = None
         self._play_task: asyncio.Task[None] | None = None
         self._generation = 0
@@ -153,7 +267,8 @@ class TtsPlayer:
             return
         gen = self._generation
         for sentence in split_sentences(text):
-            await self._text_queue.put((gen, sentence))
+            seg = self.progress.add(sentence, gen) if self._track_progress else None
+            await self._text_queue.put((gen, sentence, seg))
 
     def duck(self, gain: float = 0.2) -> None:
         # Called by the orchestrator only for verified owner speech when
@@ -163,8 +278,21 @@ class TtsPlayer:
     def unduck(self) -> None:
         self._gain = 1.0
 
-    def stop(self) -> None:
-        """Immediately halt playback and discard all queued/in-flight utterances (barge-in)."""
+    def stop(self) -> SpeechInterruption | None:
+        """Immediately halt playback and discard all queued/in-flight utterances (barge-in).
+
+        Returns what was actually voiced vs. left unsaid when the stop cut an utterance short
+        (None if nothing was pending or progress tracking is disabled).
+        """
+        snap: SpeechInterruption | None = None
+        if self._track_progress:
+            try:
+                for s in self.progress.segments:
+                    if s.status == "playing":
+                        s.played_frac = self._play_frac
+                snap = self.progress.interrupt(self._generation)
+            except Exception:
+                snap = None
         self._generation += 1
         self._stop_event.set()
         for q in (self._text_queue, self._audio_queue):
@@ -174,10 +302,12 @@ class TtsPlayer:
                 except asyncio.QueueEmpty:
                     break
         self._gain = 1.0
+        return snap
 
     def _play_pcm_blocking(self, samples: np.ndarray, samplerate: int) -> None:
         pos = 0
         total = len(samples)
+        self._play_frac = 0.0
         block = 1024
         self._speaking = True
         try:
@@ -190,13 +320,14 @@ class TtsPlayer:
                         chunk = padded
                     stream.write((chunk * self._gain).reshape(-1, 1))
                     pos += block
+                    self._play_frac = min(1.0, pos / total) if total else 1.0
         finally:
             self._speaking = False
             self._last_ended_at = time.monotonic()
 
     async def _synth_loop(self) -> None:
         while True:
-            gen, sentence = await self._text_queue.get()
+            gen, sentence, seg = await self._text_queue.get()
             if gen != self._generation:
                 continue
             if not self.available:
@@ -220,18 +351,23 @@ class TtsPlayer:
                 if self._on_synth_done is not None:
                     dur_sec = samples.size / float(sr) if sr else 0.0
                     self._on_synth_done(sentence, synth_ms, dur_sec)
-                await self._audio_queue.put((gen, sentence, samples, sr))
+                await self._audio_queue.put((gen, sentence, samples, sr, seg))
             except Exception:
                 self.available = False
 
     async def _play_loop(self) -> None:
         while True:
-            gen, sentence, samples, sr = await self._audio_queue.get()
+            gen, sentence, samples, sr, seg = await self._audio_queue.get()
             if gen != self._generation:
                 continue
+            self._play_frac = 0.0
+            if seg is not None:
+                self.progress.mark_playing(seg)
             if self._on_play_start is not None:
                 self._on_play_start(sentence)
             self._stop_event.clear()
             if self._normalize:
                 samples = normalize_pcm(samples)
             await asyncio.to_thread(self._play_pcm_blocking, samples, sr)
+            if seg is not None and gen == self._generation and not self._stop_event.is_set():
+                self.progress.mark_done(seg)

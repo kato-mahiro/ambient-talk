@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..audio.echo_guard import EchoGuard
-from ..audio.tts_player import TtsPlayer
+from ..audio.tts_player import SpeechInterruption, TtsPlayer
 from ..clients.claude import (
     DIRECT_SYSTEM_PROMPT,
     MAIN_SYSTEM_PROMPT,
@@ -136,6 +136,7 @@ class AmbientOrchestrator:
             on_play_start=self.echo_guard.record_ai_speech,
             on_synth_done=self._on_tts_synth_done,
             normalize=settings.tts_normalize_enabled,
+            track_progress=bool(getattr(settings, "tts_progress_tracking_enabled", True)),
         )
         self.jev = JevClient(settings.ai_gateway_api_key, settings.jev_endpoint, settings.jev_model)
         project_root = detect_project_root()
@@ -185,6 +186,8 @@ class AmbientOrchestrator:
         self._last_ai_reply_ts: float = 0.0
         self._last_partial_ts: float = 0.0
         self._partial_barge_task: asyncio.Task[None] | None = None
+        # One-shot note of an utterance cut off by barge-in / <stop_tts/> (consumed by next prompt).
+        self._pending_interruption: SpeechInterruption | None = None
         # speaker -> (buffered_text, merge_count, updated_at, target_action, last_scores)
         self._pending_by_speaker: dict[str, tuple[str, int, float, ActionKind, JevScores | None]] = {}
         self._wait_more_timer: asyncio.Task[None] | None = None
@@ -476,9 +479,54 @@ class AmbientOrchestrator:
         self._log(f"[BARGE-IN] オーナー発話を検知 (途中結果) -> 即TTS停止: {plain[:30]}")
         self._partial_barge_task = asyncio.create_task(self.barge_in_stop())
 
+    def _remember_interruption(self, snap: SpeechInterruption | None, *, source: str) -> None:
+        """Keep what was actually voiced vs. left unsaid so the next Claude turn knows (once)."""
+        # Defensive: ignore anything that is not a real snapshot (e.g. a stubbed/legacy stop()).
+        if not isinstance(snap, SpeechInterruption) or not getattr(
+            self.settings, "tts_progress_tracking_enabled", True
+        ):
+            return
+        try:
+            self._pending_interruption = snap
+            spoken = snap.spoken_text.strip()
+            remaining = snap.remaining_text.strip()
+            self._log(f"[TTS PROGRESS] 中断({source}) 話した: {spoken[:60] or '(なし)'} / 未発話: {remaining[:60]}")
+            # The dialogue history stored the full reply as if spoken; rewrite it to what was heard.
+            key = "".join(remaining.split())
+            for item in reversed(self._ai_dialogue_history):
+                if item.get("role") != "ai":
+                    continue
+                if key and key in "".join(str(item.get("text", "")).split()) and not item.get("interrupted"):
+                    item["full_text"] = item["text"]
+                    item["text"] = f"{spoken}（ここで割り込まれ中断。未発話: {remaining[:60]}）"
+                    item["interrupted"] = True
+                break
+        except Exception as exc:
+            self._log(f"[TTS PROGRESS WARN] {exc}")
+
+    def _take_interruption_note(self) -> tuple[str, SpeechInterruption | None]:
+        """Pop the pending interruption note (one-shot); stale notes are discarded."""
+        snap = self._pending_interruption
+        self._pending_interruption = None
+        if not isinstance(snap, SpeechInterruption) or not getattr(
+            self.settings, "tts_progress_tracking_enabled", True
+        ):
+            return "", None
+        try:
+            max_age = float(getattr(self.settings, "tts_interruption_note_max_age_sec", 180.0))
+            if time.monotonic() - snap.created_at > max_age:
+                return "", None
+            return snap.to_prompt_note(), snap
+        except Exception:
+            return "", None
+
+    def _restore_interruption(self, snap: SpeechInterruption | None) -> None:
+        if snap is not None and self._pending_interruption is None:
+            self._pending_interruption = snap
+
     async def barge_in_stop(self) -> None:
         """Immediately halt TTS playback and cancel any ongoing main Claude generation."""
-        self.tts.stop()
+        self._remember_interruption(self.tts.stop(), source="barge-in")
         cancelled = await self.claude_main.cancel_current()
         self._log(f"[BARGE-IN] 音声停止 (main_cancelled={cancelled})")
 
@@ -990,9 +1038,11 @@ class AmbientOrchestrator:
             if (forced_action is not None or next_merge_count >= 2)
             else ""
         )
+        interruption_note, interruption_snap = self._take_interruption_note()
         prompt = (
             f"{header}\n"
             f"{ambient_block}"
+            f"{interruption_note}"
             f"{self._permission_prompt_block()}"
             f"AI発話中(ai_speaking): {ai_speaking} / 前回AI発話からの経過秒数: {sec_since_ai}\n"
             f"カメラ顔情報: {faces}\n"
@@ -1021,18 +1071,21 @@ class AmbientOrchestrator:
         except Exception as exc:
             self._log(f"[CLAUDE ERR] {exc}")
             self.tts.unduck()
+            self._restore_interruption(interruption_snap)
             return
         claude_ms = (time.perf_counter() - t0) * 1000
 
         if res.cancelled:
             self._log("  [CLAUDE] バージインにより生成をキャンセルしました")
+            self._restore_interruption(interruption_snap)
             return
 
         if res.stop_tts:
-            self.tts.stop()
+            self._remember_interruption(self.tts.stop(), source="stop_tts")
             self._log(f"[{ts}] ⏹️ 発話停止 (Direct {claude_ms:.0f}ms) | [{primary_spk}] {combined_raw}")
             decision_label = "DIRECT_STOP"
         elif res.is_wait and forced_action is None and next_merge_count < 2:
+            self._restore_interruption(interruption_snap)
             self._pending_by_speaker[primary_spk] = (
                 combined_raw,
                 next_merge_count,
@@ -1192,9 +1245,11 @@ class AmbientOrchestrator:
         running = [f"{t.task_id}: {t.goal[:40]} ({t.current_step})" for t in self.opus_manager.running_tasks]
         running_line = "\n".join(running) if running else "なし"
         header = "[PROACTIVE_SILENT]" if silent_mode else "[USER_UTTERANCE]"
+        interruption_note, interruption_snap = ("", None) if silent_mode else self._take_interruption_note()
         prompt = (
             f"{header}\n"
             f"{ambient_block}"
+            f"{interruption_note}"
             f"{self._permission_prompt_block()}"
             f"話者ラベル(セッション内一時): {spk}\n"
             f"発言(raw): {raw}\n"
@@ -1217,10 +1272,12 @@ class AmbientOrchestrator:
             )
         except Exception as exc:
             self._log(f"[CLAUDE ERR] {exc}")
+            self._restore_interruption(interruption_snap)
             return
 
         if res.cancelled:
             self._log("  [CLAUDE] バージインにより生成をキャンセルしました")
+            self._restore_interruption(interruption_snap)
             return
 
         if res.spoken_segments:

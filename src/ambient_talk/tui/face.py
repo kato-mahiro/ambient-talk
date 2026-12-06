@@ -16,12 +16,15 @@ from textual.widgets import Footer, Input, Static
 
 from .app import AmbientDebugApp
 from .face_art import (
+    SIZE_PROFILES,
     STATE_COLORS,
     ChatMessage,
     FaceState,
     append_chat,
     face_frame,
+    SizeProfile,
     owner_eye_contact,
+    select_size_profile,
     speaker_color,
     spinner,
     state_from_snapshot,
@@ -90,6 +93,20 @@ class AmbientFaceApp(AmbientDebugApp):
         background: #0d1117;
         scrollbar-size-vertical: 1;
     }
+    /* ---- size profiles (class set on Screen by _apply_size_profile) ---- */
+    .size-medium #face-row { height: 12; }
+    .size-medium #face-left, .size-medium #face-right { display: none; }
+    .size-small #face-row, .size-tiny #face-row { height: 6; }
+    .size-tiny #face-row { height: 5; }
+    .size-small #face-left, .size-small #face-right,
+    .size-tiny #face-left, .size-tiny #face-right { display: none; }
+    .size-small #face, .size-tiny #face { border: none; }
+    .size-small #live-stt, .size-tiny #live-stt { display: none; }
+    .size-small #chat, .size-tiny #chat { padding: 0 1; border-top: none; }
+    .size-small #manual-input, .size-tiny #manual-input { height: 1; border-top: none; padding: 0; }
+    .size-small #face-status, .size-tiny #face-status { padding: 0; }
+    .size-tiny Footer { display: none; }
+    .size-tiny #face-status { display: none; }
     #chat-body {
         height: auto;
     }
@@ -107,6 +124,21 @@ class AmbientFaceApp(AmbientDebugApp):
         self._chat_dirty = False
         self._live_text = ""
         self._live_ts = 0.0
+        self._profile: SizeProfile = SIZE_PROFILES["large"]
+
+    def _apply_size_profile(self, width: int, height: int) -> None:
+        prof = select_size_profile(width, height)
+        if prof.name != self._profile.name or not self.screen.has_class(f"size-{prof.name}"):
+            for name in SIZE_PROFILES:
+                self.screen.set_class(name == prof.name, f"size-{name}")
+            self._profile = prof
+            self._chat_dirty = True  # re-render chat for the new density
+
+    def on_resize(self, event) -> None:  # type: ignore[no-untyped-def]
+        try:
+            self._apply_size_profile(event.size.width, event.size.height)
+        except Exception:
+            pass
 
     def compose(self) -> ComposeResult:
         yield Static("", id="face-status")
@@ -143,6 +175,10 @@ class AmbientFaceApp(AmbientDebugApp):
             return
         self._tick += 1
         tick = self._tick
+        try:
+            self._apply_size_profile(self.size.width, self.size.height)
+        except Exception:
+            pass
         st = self.orchestrator.get_status()
         try:
             state = state_from_snapshot(st, listening=self._is_listening())
@@ -160,19 +196,27 @@ class AmbientFaceApp(AmbientDebugApp):
             pass
 
     def _render_face(self, state: FaceState, tick: int, contact: bool, n_running: int) -> None:
-        frame = face_frame(state, tick, eye_contact=contact)
+        prof = self._profile
+        frame = face_frame(state, tick, eye_contact=contact, profile=prof)
         accent = STATE_COLORS[state][0]
-        orbit = subagent_orbit(n_running, tick, width=40)
-        top = f"[#3fb950]{orbit}[/]" if orbit else ""
         label = f"[bold {accent}]{frame.label}[/]"
         if state != FaceState.SUBAGENT and n_running:
-            label += f"  [#3fb950]· 裏タスク ×{n_running}[/]"
+            label += f"  [#3fb950]· 裏タスク ×{n_running}[/]" if prof.name != "tiny" else f" [#3fb950]×{n_running}[/]"
         elif state == FaceState.SUBAGENT:
             label = f"[bold {accent}]{frame.label} ×{n_running}[/]"
-        body = [top, *frame.lines, f"[{accent}]{escape(frame.deco)}[/]", label]
+        if prof.name in ("large", "medium"):
+            orbit = subagent_orbit(n_running, tick, width=40 if prof.name == "large" else 24)
+            top = f"[#3fb950]{orbit}[/]" if orbit else ""
+            body = [top, *frame.lines, f"[{accent}]{escape(frame.deco)}[/]", label]
+        else:
+            # compact: eyes + mouth, then a single caption line (deco merged into the label)
+            deco = f"[{accent}]{escape(frame.deco)}[/] " if frame.deco and prof.name == "small" else ""
+            body = [*frame.lines, f"{deco}{label}"]
         self.query_one("#face", Static).update("\n".join(body))
 
     def _render_side_panels(self, st, state: FaceState, tick: int, contact: bool, running) -> None:  # type: ignore[no-untyped-def]
+        if not self._profile.side_panels:
+            return
         left: list[str] = []
         if st.camera_connected:
             if not st.faces:
@@ -222,8 +266,9 @@ class AmbientFaceApp(AmbientDebugApp):
             w.update("")
 
     def _render_chat(self) -> None:
+        prof = self._profile
         lines: list[str] = []
-        for m in self._chat[-60:]:
+        for m in self._chat[-prof.chat_messages :]:
             color = speaker_color(m.role, m.speaker)
             hhmm = time.strftime("%H:%M", time.localtime(m.ts))
             if m.role == "ai":
@@ -233,7 +278,10 @@ class AmbientFaceApp(AmbientDebugApp):
                 label = "手入力" if m.speaker == "MANUAL" else m.speaker
                 badge = f"[bold #0b0e14 on {color}] {escape(label)} [/]"
                 text = escape(m.text)
-            lines.append(f"[#484f58]{hhmm}[/] {badge} {text}")
-            lines.append("")
+            if prof.chat_compact:
+                lines.append(f"{badge} {text}")
+            else:
+                lines.append(f"[#484f58]{hhmm}[/] {badge} {text}")
+                lines.append("")
         self.query_one("#chat-body", Static).update("\n".join(lines).rstrip())
         self.query_one("#chat", VerticalScroll).scroll_end(animate=False)
