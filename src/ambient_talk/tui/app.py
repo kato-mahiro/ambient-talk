@@ -231,7 +231,7 @@ class AmbientDebugApp(App[None]):
         if st.pending_permission is not None:
             activity = f"{spin} ⚠️承認待ち"
         elif st.claude_main_busy:
-            activity = f"{spin} MAIN:{self.settings.claude_main_model}生成中"
+            activity = f"{spin} MAIN:{self.orchestrator.main_model_label}生成中"
         elif st.jev_busy:
             activity = f"{spin} JEV:判定中"
         elif st.tts_speaking:
@@ -281,7 +281,7 @@ class AmbientDebugApp(App[None]):
         main_state = f"{spin} 思考中..." if st.claude_main_busy else "idle"
         sid_short = st.claude_session_id[:12] if st.claude_session_id else "auto"
         lines = [
-            f"MAIN ({self.settings.claude_main_model}): {main_state}",
+            f"MAIN ({self.orchestrator.main_model_label}): {main_state}",
             f"SESSION: {sid_short}",
             f"未報告キュー: {st.pending_reports} 件",
             "────────────────────",
@@ -316,9 +316,15 @@ class AmbientDebugApp(App[None]):
         await self.orchestrator.barge_in_stop()
 
     async def action_approve_perm(self) -> None:
+        if self.orchestrator.active_permission is None and self.orchestrator._pending_subagent_confirm is not None:
+            await self.orchestrator._resolve_subagent_confirm(True, source="key:ctrl+y")
+            return
         await self.orchestrator.resolve_permission(True, source="key:ctrl+y", speak_ack=True)
 
     async def action_deny_perm(self) -> None:
+        if self.orchestrator.active_permission is None and self.orchestrator._pending_subagent_confirm is not None:
+            await self.orchestrator._resolve_subagent_confirm(False, source="key:ctrl+n")
+            return
         await self.orchestrator.resolve_permission(False, source="key:ctrl+n", speak_ack=True)
 
     def action_raise_addr(self) -> None:

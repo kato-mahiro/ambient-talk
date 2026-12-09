@@ -34,6 +34,11 @@ KOKORO_BASE_URL = (
 )
 KOKORO_MODEL_FILE = "kokoro-v1.0.int8.onnx"
 KOKORO_VOICES_FILE = "voices-v1.0.bin"
+SENSE_VOICE_BASE_URL = (
+    "https://huggingface.co/csukuangfj/"
+    "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/resolve/main"
+)
+SENSE_VOICE_FILES = ("model.int8.onnx", "tokens.txt")
 
 
 def _download_bytes(url: str, label: str) -> bytes:
@@ -95,6 +100,18 @@ def ensure_lrasd_models(models_dir: Path = MODELS_DIR) -> tuple[Path, Path, Path
         for name in LRASD_FILES
     ]
     return paths[0], paths[1], paths[2]
+
+
+def ensure_sense_voice_model(sense_dir: Path = MODELS_DIR / "sense-voice") -> tuple[Path, Path]:
+    """Ensure the SenseVoice int8 ASR model and tokens (~237 MB) for the wake monitor.
+
+    ``sense_dir`` is the final directory holding ``model.int8.onnx`` and ``tokens.txt``.
+    """
+    model_path, tokens_path = (
+        ensure_file(name, f"{SENSE_VOICE_BASE_URL}/{name}", models_dir=sense_dir)
+        for name in SENSE_VOICE_FILES
+    )
+    return model_path, tokens_path
 
 
 def ensure_kokoro_models(models_dir: Path = MODELS_DIR) -> tuple[Path, Path]:

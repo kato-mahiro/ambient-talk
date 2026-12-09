@@ -256,7 +256,12 @@ class AmbientFaceApp(AmbientDebugApp):
         conns = " ".join(
             [dot(st.soniox_connected, "MIC"), dot(st.camera_connected, "CAM"), dot(st.tts_connected, "TTS"), dot(st.mysql_connected, "DB")]
         )
-        self.query_one("#face-status", Static).update(f"ドロシー  {mode}   {conns}")
+        from .. import __version__
+
+        stt_prov = (getattr(self.orchestrator.settings, "stt_provider", "soniox") or "soniox").strip().lower()
+        self.query_one("#face-status", Static).update(
+            f"ドロシー v{__version__}  {mode}   {conns}   STT:{stt_prov}"
+        )
 
     def _render_live_stt(self, state: FaceState) -> None:
         w = self.query_one("#live-stt", Static)

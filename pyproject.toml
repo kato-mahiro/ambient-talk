@@ -1,6 +1,6 @@
 [project]
 name = "ambient-talk"
-version = "0.1.0"
+version = "1.0.22"
 description = "Always-on ambient voice dialogue agent surface powered by Claude Code and Jev"
 license = { text = "MIT" }
 requires-python = ">=3.12,<3.13"
@@ -15,6 +15,7 @@ dependencies = [
     "onnxruntime>=1.20.0",
     "pydantic>=2.10.0",
     "pydantic-settings>=2.7.0",
+    "pyswisseph==2.10.3.2",
     "python-dotenv>=1.0.1",
     "sherpa-onnx>=1.10.0",
     "sounddevice>=0.5.1",

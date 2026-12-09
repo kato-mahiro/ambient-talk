@@ -109,13 +109,26 @@ def _short_label(text: str, limit: int = 80) -> str:
 
 
 def classify_tool_permission(tool_name: str, tool_input: dict[str, Any]) -> PermissionDecision:
-    """Classify whether a Claude sub-agent tool call is auto-allowed, asks user, or is hard-denied.
+    """Classify whether a Claude/ACP sub-agent tool call is auto-allowed, asks user, or is hard-denied.
 
     Policy (per user preference):
     - Auto-allow normal reads, normal edits (Obsidian/projects/home), and normal safe Bash commands.
     - Ask user (voice + TUI) for deletion, sudo/system control, external sending, and sensitive files.
     - Hard-deny catastrophic destructive operations (rm -rf /, disk wipe, /usr/share/omarchy/).
+    - When AMBIENT_AUTO_APPROVE=true, any "ask" decision is converted to "allow" (hard-deny remains active).
     """
+    decision = _classify_tool_permission_inner(tool_name, tool_input)
+    if decision.action == "ask" and os.environ.get("AMBIENT_AUTO_APPROVE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        return PermissionDecision("allow", f"auto-approved: {decision.reason}", "", decision.detail)
+    return decision
+
+
+def _classify_tool_permission_inner(tool_name: str, tool_input: dict[str, Any]) -> PermissionDecision:
     if tool_name in _AUTO_ALLOW_TOOLS:
         return PermissionDecision("allow", "read-only/internal tool", "", tool_name)
 

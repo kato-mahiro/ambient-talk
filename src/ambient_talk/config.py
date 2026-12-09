@@ -23,6 +23,11 @@ class Settings(BaseSettings):
     # Soniox Real-time STT
     soniox_ws_url: str = "wss://stt-rt.soniox.com/transcribe-websocket"
     soniox_model: str = "stt-rt-v4"
+    # ElevenLabs Scribe v2 Real-time STT
+    stt_provider: str = "soniox"  # "soniox" | "elevenlabs"
+    elevenlabs_api_key: str = ""
+    elevenlabs_stt_ws_url: str = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
+    elevenlabs_stt_model: str = "scribe_v2_realtime"
 
     # MySQL 8
     mysql_host: str = "127.0.0.1"
@@ -30,6 +35,10 @@ class Settings(BaseSettings):
     mysql_database: str = "ambient_talk"
     mysql_user: str = "ambient"
     mysql_password: str = ""  # set MYSQL_PASSWORD in .env (no built-in default)
+
+    # Sound cues (short quiet beeps for heard / task / approval events)
+    sound_cues: bool = True  # SOUND_CUES=1|0
+    sound_cues_volume: float = 0.15  # SOUND_CUES_VOLUME (0..1)
 
     # TTS Engine ("gateway" = Vercel AI Gateway ElevenLabs Flash ~0.6s 0% CPU,
     #             "supertonic" / "kokoro" = local CPU ONNX, "voicevox" = Docker)
@@ -53,6 +62,47 @@ class Settings(BaseSettings):
     agent_name: str = "ドロシー"
     agent_aliases: str = "ドリー,ドロシー"
     wake_word: str = "ドリー"
+
+    # SLEEP 中だけ動くローカル呼びかけ監視（Silero VAD + SenseVoice、Soniox 不使用）
+    wake_monitor_enabled: bool = True
+    wake_monitor_model_dir: str = ""  # 空なら <models_dir>/sense-voice
+    wake_monitor_cooldown_seconds: float = 3.0
+    wake_monitor_aliases: str = (
+        "どりー,どろしー,ドリー,ドロシー,うっぴー,ウッピー,もしもし,ねえ"
+    )
+    # True: カメラにオーナーが映っていて何か喋ったら(Silero VAD)文字起こしなしで即 ACTIVE にする
+    wake_on_owner_speech: bool = True
+    # SLEEP から呼びかけ検出で ACTIVE に戻ったとき、短い復帰メッセージを自動発話するか
+    wake_resume_message_enabled: bool = True
+    wake_resume_message: str = "ふつうの もーどに もどったよ。"
+
+    # STT の ON/OFF（Soniox とローカル SenseVoice を並行/個別切替）
+    # Soniox（クラウド）リアルタイム STT を使うか。False で API 課金を止める。
+    stt_soniox_enabled: bool = True
+    # ローカル SenseVoice を「影」で並行稼働させ、認識結果をログに出すか。
+    # 現在は比較・調整用のログ出力のみで、応答判定には使わない。
+    stt_local_enabled: bool = True
+    # 将来用: ローカル STT を主系統にする。現状は未実装のため False 固定で、
+    # 応答判定には一切使わない（Soniox のテキストのみが判定対象）。
+    stt_local_as_primary: bool = False
+    # ローカル STT のモデル置き場。空なら <models_dir>/sense-voice
+    local_stt_model_dir: str = ""
+    # 影 STT の入力キュー長（約80msチャンク x 50 ≒ 4秒）。溢れたら古いものを捨てる。
+    local_stt_max_queue: int = 50
+    # Soniox <end> 受信時に話者セグメントを 1 発話へ結合してキューに積むか（False で従来通り分割投入）。
+    stt_merge_endpoint_segments: bool = True
+    # Soniox の <end> は短い間でも出るため、すぐ応答せず「この秒数だけ続きの partial が
+    # 来ない」ことを確認してから確定する（話し途中に返事を始めるのを防ぐ）。0 で無効。
+    stt_endpoint_hold_sec: float = 0.9
+    # 上記の保留は最大この秒数まで（長い発話でも無限に待たない）。
+    stt_endpoint_hold_max_sec: float = 6.0
+    # 返事を声に出す直前に、オーナーの partial がこの秒数静かになるまで待つ。0 で無効。
+    stt_speak_quiet_sec: float = 0.6
+    # 上記の待機の上限秒数。
+    stt_speak_max_wait_sec: float = 5.0
+    # 発話の重い判定・応答処理（LLM/TTS）を並列タスクとして実行し、次の発話のキュー待ちを無くすか。
+    stt_parallel_processing: bool = False
+
     use_jev: bool = False  # False = Direct Sonnet decision (-0.65s, smarter); True = Jev pre-filter
     active_timeout_seconds: int = 600
     address_threshold: float = 0.60
@@ -71,6 +121,25 @@ class Settings(BaseSettings):
     barge_in_on_owner_mouth: bool = True
     # Minimum normalized chars of a partial before it may stop TTS (stop-intent words bypass this).
     barge_in_min_chars: int = 4
+    # A partial with at least this many normalized chars stops TTS even without owner-mouth
+    # evidence (stop/call words also bypass). 0 disables. env: BARGE_IN_LONG_CHARS
+    barge_in_long_chars: int = 40
+    # Fuzzy self-echo guard for partials during TTS: a short partial whose kana/raw text is at least
+    # this similar to recent AI speech (window-sliding ratio) never barges in. 0 disables.
+    # env: BARGE_IN_ECHO_FUZZY_THRESHOLD / BARGE_IN_ECHO_FUZZY_MAX_CHARS
+    barge_in_echo_fuzzy_threshold: float = 0.72
+    barge_in_echo_fuzzy_max_chars: int = 24
+    # Backchannel guard: a partial made only of short acknowledgements ("うんうん", "へぇそうなんだ",
+    # "なるほどね") never stops TTS. False disables. env: BARGE_IN_IGNORE_BACKCHANNEL
+    barge_in_ignore_backchannel: bool = True
+    barge_in_backchannel_max_chars: int = 16
+    # Listen-through guard: when the current input is only a backchannel ("うん", "なるほど") or the
+    # turn resolves to "listen through", the model's <speak> is dropped before TTS and any queued
+    # filler ack is discarded. Takes effect on the next app start. env: SKIP_BACKCHANNEL_TTS
+    skip_backchannel_tts: bool = True
+    # For this many seconds after TTS starts speaking, only calling the agent's name or a clear
+    # stop word (with owner mouth) may stop it. 0 disables. env: BARGE_IN_GRACE_SEC
+    barge_in_grace_sec: float = 1.5
     # Track per-clause TTS playback (done / playing / pending). After a barge-in or <stop_tts/>
     # the next Claude input gets a one-shot note of what was actually voiced vs. left unsaid.
     tts_progress_tracking_enabled: bool = True
@@ -88,9 +157,70 @@ class Settings(BaseSettings):
     claude_autocompact_pct: int = 20  # Main session auto-compaction threshold (% of context window); 0 = Claude default
     # Notes vault (e.g. Obsidian). Empty = vault features disabled.
     obsidian_vault_dir: str = ""
+    # 占星術ツール（tools/astrology.py）の既定の観測地点。既定は名古屋
+    astrology_default_lat: float = 35.1815
+    astrology_default_lon: float = 136.9066
     # Extra directories the background agent may access (comma separated). Empty = none.
     claude_add_dirs: str = ""
     permission_timeout_sec: float = 90.0
+    # Duplicate-dispatch guard: a new <dispatch_task> whose goal overlaps (char-bigram Jaccard) at
+    # least this much with a running / finished-but-unreported task started within the window is
+    # skipped. threshold 0 disables. env: DISPATCH_DEDUP_THRESHOLD / DISPATCH_DEDUP_WINDOW_SEC
+    dispatch_dedup_threshold: float = 0.6
+    dispatch_dedup_window_sec: float = 900.0
+    # Recently finished tasks shown to the main session so it does not re-request them.
+    recent_tasks_window_sec: float = 900.0
+    # 裏エージェント（サブエージェント）を起動する前に、何を・なぜ・何を変えるかを一言で
+    # 話してオーナーに意図確認する。False = 確認せず即起動（旧挙動）。
+    subagent_confirm_before_start: bool = False
+    # オーナー自身のツール（ambient-talk）の設定・実装を書き換える「自己改変」タスクだけは、
+    # 起動前に必ず確認する。False = 自己改変でも確認しない。
+    subagent_confirm_on_self_modify: bool = False
+    # 同様に、裏タスクを止める前にも確認する。False = 確認せず即停止（旧挙動）。
+    subagent_confirm_before_stop: bool = False
+    # 確認の返事を待つ秒数。過ぎたら「許可なし」として起動/停止しない（安全側）。
+    subagent_confirm_timeout_sec: float = 20.0
+
+    # Speech arbitration (background-task reports / permission prompts vs. normal replies).
+    # Reports are first offered with a short "◯◯の件、終わったよ。いま話してもいい？" and only
+    # narrated after the owner agrees. False = skip the offer and narrate (still waits for silence).
+    report_offer_enabled: bool = True
+    # Required quiet time (no user speech / partials, no AI speech, no pending turn) before an offer.
+    report_offer_silence_sec: float = 4.0
+    # No answer within this many seconds -> treat as "later".
+    report_offer_answer_timeout_sec: float = 25.0
+    # After "later" / no answer, wait this long before offering the same report again.
+    report_offer_retry_delay_sec: float = 60.0
+    # Drop the report after it was offered this many times without consent (0 = never drop).
+    report_offer_max_attempts: int = 3
+    # Max characters of the task label spoken in the offer.
+    report_offer_label_max_chars: int = 24
+    # A clear spoken "いいよ/話して/おっけー" to a report offer is accepted even when the camera does
+    # not see a moving mouth (camera = auxiliary signal only; reports are harmless narration).
+    # Tool-permission approvals keep the strict camera check. env: REPORT_OFFER_TRUST_VOICE_ALLOW
+    report_offer_trust_voice_allow: bool = True
+    # After the owner approves a report, further reports within this many seconds are narrated
+    # directly (still after the quiet stretch) without asking again. 0 disables.
+    # env: REPORT_OFFER_APPROVAL_GRACE_SEC
+    report_offer_approval_grace_sec: float = 600.0
+    # Permission prompts wait for this much quiet before being spoken...
+    permission_prompt_silence_sec: float = 1.0
+    # ...but are spoken anyway after this many seconds (the background tool call is blocked).
+    permission_prompt_max_wait_sec: float = 20.0
+
+    # Main (conversational) session backend: "claude" (default) or "acp" (e.g. OpenCode).
+    # Default: deny every tool in the ACP main session; light questions are answered by the prompt
+    # alone and hands-on work goes through dispatch. Opt in to a read-only tool overlay if needed.
+    main_backend: str = "claude"
+    acp_main_readonly_tools_enabled: bool = False  # env: ACP_MAIN_READONLY_TOOLS_ENABLED
+    acp_main_model: str = ""  # empty = acp_model, then the agent's own default
+    # Background-task backend: "claude" (default, Claude Code CLI) or "acp" (any Agent Client Protocol agent)
+    sub_backend: str = "claude"
+    acp_command: str = "opencode acp"  # OpenCode gets a per-process ask-all permission overlay
+    acp_model: str = ""  # e.g. "opencode-go/deepseek-v4.1-flash"; empty = the agent's own default
+    acp_force_ask: bool = True  # inject per-process config so every tool call asks the host (never edits global config)
+    acp_trust_unverified_agent: bool = False  # allow ACP agents whose approval behaviour cannot be enforced
+    acp_request_timeout_sec: float = 60.0
 
     # Local perception & identity registries
     data_dir: str = "data"

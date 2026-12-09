@@ -34,7 +34,7 @@ wheels = [
 
 [[package]]
 name = "ambient-talk"
-version = "0.1.0"
+version = "1.0.22"
 source = { editable = "." }
 dependencies = [
     { name = "aiomysql" },
@@ -47,6 +47,7 @@ dependencies = [
     { name = "onnxruntime" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
+    { name = "pyswisseph" },
     { name = "python-dotenv" },
     { name = "sherpa-onnx" },
     { name = "sounddevice" },
@@ -77,6 +78,7 @@ requires-dist = [
     { name = "onnxruntime", specifier = ">=1.20.0" },
     { name = "pydantic", specifier = ">=2.10.0" },
     { name = "pydantic-settings", specifier = ">=2.7.0" },
+    { name = "pyswisseph", specifier = "==2.10.3.2" },
     { name = "python-dotenv", specifier = ">=1.0.1" },
     { name = "sherpa-onnx", specifier = ">=1.10.0" },
     { name = "sounddevice", specifier = ">=0.5.1" },
@@ -966,6 +968,12 @@ sdist = { url = "https://files.pythonhosted.org/packages/e4/11/b213bebff18258436
 wheels = [
     { url = "https://files.pythonhosted.org/packages/38/bb/d215ee7c73b61497b28a5503f9f53523f294fcc936762b7caf90e0c1c2b5/pyparsing-3.3.3-py3-none-any.whl", hash = "sha256:ece8c00a69cf01b45d0b1dedabb469c90d8caf996d4fda40f147627a122849a4", size = 126420, upload-time = "2026-09-20T20:59:04.025Z" },
 ]
+
+[[package]]
+name = "pyswisseph"
+version = "2.10.3.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/66/a6/db70d67a00dda42ebd033538c086879328f4c17f670eafe8aca2f11abfef/pyswisseph-2.10.3.2.tar.gz", hash = "sha256:c54c305e83dbd5d2b71e58d8a69d8ee41de24c4d3328ce09e2af860a3537624d", size = 6940913, upload-time = "2023-06-04T17:05:53.293Z" }
 
 [[package]]
 name = "pytest"

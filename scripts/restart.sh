@@ -63,8 +63,11 @@ fi
 
 # --- 起動（元と同じ: プロジェクト直下で `uv run ambient-talk run`）---
 cd "$PROJECT_DIR" || { log "ERROR: cd 失敗"; exit 1; }
-log "起動: uv run ambient-talk run"
-setsid nohup uv run ambient-talk run >>"$APP_OUT" 2>&1 < /dev/null &
+# 動作中だけサスペンドを抑止する（アプリ終了で systemd-inhibit も終了し自動解除される）
+log "起動: systemd-inhibit --what=sleep uv run ambient-talk run"
+: > "$APP_OUT"
+setsid nohup systemd-inhibit --what=sleep --who=ambient-talk --why="voice agent running" --mode=block \
+    uv run ambient-talk run >>"$APP_OUT" 2>&1 < /dev/null &
 NEWPID=$!
 
 # --- 起動確認 ---

@@ -16,6 +16,10 @@ from typing import Any
 from .permissions import PermissionRequest, classify_tool_permission
 from .workspace import detect_cli_executable, detect_project_root
 
+# One stream-json line (e.g. a large tool result) can far exceed asyncio's 64 KiB default.
+_STREAM_LIMIT = 16 * 1024 * 1024
+_STDERR_KEEP = 8192
+
 _SPEAK_RE = re.compile(r"<speak>(.*?)</speak>", re.DOTALL)
 _SILENT_RE = re.compile(r"<silent\s*/?>", re.IGNORECASE)
 _WAIT_RE = re.compile(r"<wait\s*/?>", re.IGNORECASE)
@@ -30,11 +34,56 @@ _ABORT_RE = re.compile(r"<abort_task>(.*?)</abort_task>", re.DOTALL)
 _CODE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
 _URL_RE = re.compile(r"https?://\S+")
 
+# Blocks whose *entire body* must never reach TTS: sub-agent instructions, tool logs,
+# and internal notes. They may legitimately contain quoted examples like
+# `<speak>...</speak>`, which used to be mistaken for real speech by the stream parser.
+_NON_SPEECH_TAGS = (
+    "dispatch_task",
+    "abort_task",
+    "tool_use",
+    "tool_call",
+    "tool_result",
+    "analysis",
+    "thinking",
+    "internal",
+    "memo",
+    "log",
+)
+_NON_SPEECH_OPEN_RE = re.compile(
+    r"<(" + "|".join(_NON_SPEECH_TAGS) + r")\b[^<>]*>",
+    re.IGNORECASE,
+)
+_NON_SPEECH_BLOCK_RE = re.compile(
+    r"<(" + "|".join(_NON_SPEECH_TAGS) + r")\b[^<>]*>.*?(?:</\1\s*>|\Z)",
+    re.DOTALL | re.IGNORECASE,
+)
+# Any leftover XML-ish control tag (e.g. a quoted `<speak>` in a spoken sentence).
+_ANY_TAG_RE = re.compile(r"</?[A-Za-z_][A-Za-z0-9_-]*(?:\s[^<>]{0,200})?/?>")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+_ASCII_PATH_RE = re.compile(
+    r"(?<!\S)(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]*"
+    r"|(?<!\S)(?:~|\.{1,2})?/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]*)*"
+)
+_ASCII_FILENAME_RE = re.compile(
+    r"(?<!\S)[A-Za-z0-9_.-]+\.(?:py|md|json|ya?ml|toml|sh|txt|log|conf|cfg|ini|js|ts|tsx|rs|go|c|h|cpp|html|css|pdf)\b",
+    re.IGNORECASE,
+)
+_CLI_FLAG_RE = re.compile(r"(?<!\S)--?[A-Za-z][A-Za-z0-9_-]*")
+# Command / log fragments that should never be pronounced.
+_LOGISH_RE = re.compile(
+    r"\b(?:grep|ripgrep|awk|sed|curl|wget|npm|npx|py_compile|sudo|systemctl|"
+    r"Traceback|import|def|class)\b"
+)
+_JAPANESE_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+_SPEECH_BLOCK_START_RE = re.compile(r"^\s*(?:\d+\s*[.、)]|[-*・]|【)")
+
 MAIN_SYSTEM_PROMPT = """あなたは Linux (omarchy) 上で常駐する音声対話エージェントのメイン窓口です。
 あなたの名前は「ドロシー」（愛称：「ドリー」）、一人称は「私（わたし）」です。ユーザーから「ドリー」「ドロシー」と呼ばれたら自分への呼びかけとして自然に答えてください。
 
 ルールを厳守してください:
 1. ユーザーに声に出して喋りたい内容だけを必ず <speak>〜</speak> で囲み、応答の一番最初に出力してください。タグの外に書いた文章は読み上げられません。
+   - <speak> の中には他のタグ（<speak>・<dispatch_task>・<silent/> など）を絶対に入れないでください。タグや記号は声に出さないため自動で除去されますが、入れ子にすると読み上げが崩れます。
+   - <dispatch_task>・<abort_task> の中身は裏エージェントへの指示文であり、絶対に読み上げられません。ログ・コマンド・ファイルパス・箇条書き・手順は <speak> の外（dispatch の中）に書いてください。
 2. <speak> の中身は自然な日本語の話し言葉（通常の漢字かな混じり）で 1〜2 文に短くまとめ、マークダウン記号・箇条書き・コード・URL・ファイルパスは含めないでください。
 3. 読点「、」や句点「。」ごとに音声合成して読み上げるため、自然な息継ぎの位置に「、」を入れてください。
 4. 入力の【直近の周囲の会話（黙って聞いていた内容）】は、あなたが直前まで周囲で聞いていた人間同士の会話や独り言です。「ね、聞いてた？」「お前はどう思う？」「白黒つけて」のように話題を振られたら、この直近の周囲の会話を踏まえて一発で自然に答えてください。ただし、「もしもし」「聞こえる？」のようなただの呼びかけだけのときは、周囲の会話には勝手に触れず、短く挨拶だけ返してください。
@@ -50,15 +99,17 @@ MAIN_SYSTEM_PROMPT = """あなたは Linux (omarchy) 上で常駐する音声対
 10. 入力には音声認識の生テキスト(raw)とひらがな読み(kana)が併記されます。同音異義語や英語・固有名詞の誤変換（例: 「マーチ」「おまーち」→ 直前の「omarchy」、「オブシディアン」→ Obsidian）は kana と直前の会話文脈から柔軟に復元して理解してください。
 11. 入力に【現在承認待ちの操作】が含まれているとき、ユーザーがその操作を許可する意図を明確に示したら <approve_tool/> を、拒否・中止する意図を示したら <deny_tool/> を <speak> と一緒に出力してください。ユーザーが操作内容について質問しているだけのときは許可も拒否もせず、<speak> で分かりやすく説明だけ返してください。
 12. 入力に【前回のあなたの発話は割り込みで中断されました】があるとき、ユーザーが実際に聞いたのは「実際に声に出した部分」だけです。まずは割り込んだ相手の今の発言に応え、言えなかった残りは話の流れで必要なときだけ短く自然に言い直してください（止めてと言われた直後や話題が変わったときは触れなくてよい）。
+13. 同じ調査・同じ依頼を繰り返さないでください。<dispatch_task> を出す前に、入力に含まれる裏タスクの状況（実行中・完了済み）を確認し、同種のタスクを重複して出さないでください。すでに実行中・完了済みなら、それを待つか結果を使い、新たに dispatch せず <speak> だけで短く返してください。
 """
 
 DIRECT_SYSTEM_PROMPT = MAIN_SYSTEM_PROMPT + """
 【自律応答判定ルール（DIRECT_DECIDE モード）】
-あなた自身が、カメラ情報（顔ID・視線 `looking_at_cam`・LR-ASD発話判定 `mouth_moving`）・発言内容・これまでの会話履歴を総合して「今、声に出して反応すべきか、黙って聞き流すべきか」を直接判断してください。
+あなた自身が、発言内容とこれまでの会話履歴を主な根拠に「今、声に出して反応すべきか、黙って聞き流すべきか」を直接判断してください。カメラ情報（顔ID・視線 `looking_at_cam`・LR-ASD発話判定 `mouth_moving`）はあくまで補助情報で、カメラを見ていない・口元が映っていないことは黙る理由になりません。
 
 出力形式は次のいずれかです（迷ったら余計な説明をせずタグだけ出力すること）：
 - **返事すべきとき**：`<speak>〜</speak>` を出力する（必要なら `<dispatch_task>` / `<abort_task>` も併記）。
   - 「ドリー」「ドロシー」「もしもし」「ねえ」「聞いてた？」「どう思う？」などの呼びかけ・質問・依頼。
+  - 上記のような呼びかけ・質問・依頼なら、`looking_at_cam=false` や `mouth_moving=false` でも必ず <speak> で返事する（オーナーはカメラを見ずに話すことが多い）。
   - あなたの直前の質問や話題振りに対する回答（同席者からの回答や、少し斜めを向いての回答も含む）。
   - 直前の対話の自然な続き・感想・ツッコミ。
 - **黙って聞き流すべきとき**：**`<silent/>`** だけを出力する（`<speak>` は絶対に出さない！）。
@@ -66,25 +117,46 @@ DIRECT_SYSTEM_PROMPT = MAIN_SYSTEM_PROMPT + """
   - オーナーの単なる独り言・つぶやき（「うーん」「めんどくさい」「まあこれでいいか」等）。
   - テレビ・動画・BGM の音声、雑音。
   - AI 発話中（`ai_speaking=True`）の単なる相槌（「うん」「なるほど」「へぇ」）。
+  - ※カメラ非注視（`looking_at_cam=false`）や口元が見えないことだけを理由に `<silent/>` を選ばないこと。
   - ※聞き流す会話の中に、裏で先に調べておくと役立つ明確な技術・調査タスクがあるときだけ `<silent/>` と一緒に `<dispatch_task>` を静かに出してもよい。
 - **話し途中でブツ切り・言いかけのとき**：**`<wait/>`** だけを出力する（2秒待って続きが来なければ自動で返答に進みます）。
 - **AI 発話中に「うるさい」「ちょっと黙って」「ストップ」と止められたとき**：**`<stop_tts/>`** だけを出力する（余計な謝罪を喋らずピタッと黙る！）。
 """
 
 
+def strip_non_speech_blocks(text: str) -> str:
+    """Remove dispatch/tool/thinking blocks (including unclosed ones) before TTS extraction."""
+    return _NON_SPEECH_BLOCK_RE.sub(" ", text)
+
+
+def _looks_like_speech(text: str) -> bool:
+    """Reject fragments that look like command output / logs / notes rather than Japanese speech."""
+    if not text or not _JAPANESE_RE.search(text):
+        return False
+    if _SPEECH_BLOCK_START_RE.match(text):
+        return False
+    return _LOGISH_RE.search(text) is None
+
+
 def sanitize_for_speech(text: str) -> str:
-    """Strip code blocks, URLs, and markdown noise as a safety net before TTS."""
-    cleaned = _CODE_BLOCK_RE.sub("", text)
-    cleaned = _URL_RE.sub("", cleaned)
+    """Strip control blocks, code, paths, command fragments and markdown noise before TTS."""
+    cleaned = strip_non_speech_blocks(text)
+    cleaned = _CODE_BLOCK_RE.sub(" ", cleaned)
+    cleaned = _URL_RE.sub(" ", cleaned)
+    cleaned = _INLINE_CODE_RE.sub(" ", cleaned)
+    cleaned = _ANY_TAG_RE.sub(" ", cleaned)
+    cleaned = _ASCII_PATH_RE.sub(" ", cleaned)
+    cleaned = _ASCII_FILENAME_RE.sub(" ", cleaned)
+    cleaned = _CLI_FLAG_RE.sub(" ", cleaned)
     cleaned = re.sub(r"[`*#_~]+", "", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned
+    return cleaned if _looks_like_speech(cleaned) else ""
 
 
 def extract_speak_segments(text: str) -> list[str]:
     """Extract only spoken segments enclosed in <speak>...</speak> tags."""
     out: list[str] = []
-    for m in _SPEAK_RE.finditer(text):
+    for m in _SPEAK_RE.finditer(strip_non_speech_blocks(text)):
         seg = sanitize_for_speech(m.group(1))
         if seg:
             out.append(seg)
@@ -120,9 +192,20 @@ class SpeakStreamParser:
     ) -> None:
         self.first_min_chars = first_min_chars
         self.next_min_chars = next_min_chars
-        self._in_speak = False
+        self._mode = "text"  # "text" | "speak" | "skip" | "fence"
+        self._skip_tag = ""
+        self._fence_return = "text"
         self._buf = ""
         self._emitted_count = 0
+
+    @staticmethod
+    def _partial_suffix(buf: str, tag: str) -> str:
+        """Return the longest tail of `buf` that could be the start of `tag`."""
+        max_len = min(len(buf), len(tag) - 1)
+        for size in range(max_len, 0, -1):
+            if buf[-size:].lower() == tag[:size].lower():
+                return buf[-size:]
+        return ""
 
     def feed(self, delta: str) -> list[str]:
         if not delta:
@@ -131,19 +214,85 @@ class SpeakStreamParser:
         emitted: list[str] = []
 
         while self._buf:
-            if not self._in_speak:
-                idx = self._buf.find(_SPEAK_OPEN)
+            if self._mode == "fence":
+                idx = self._buf.find("```")
                 if idx == -1:
+                    # Discard code; keep only a possible partial closing fence.
+                    self._buf = self._buf[-2:] if len(self._buf) > 2 else self._buf
+                    break
+                self._buf = self._buf[idx + 3 :]
+                self._mode = self._fence_return
+                self._fence_return = "text"
+                continue
+
+            if self._mode == "skip":
+                close = f"</{self._skip_tag}>"
+                idx = self._buf.lower().find(close)
+                if idx == -1:
+                    # Discard the body; keep only a possible partial closing tag.
+                    self._buf = self._partial_suffix(self._buf, close)
+                    break
+                self._buf = self._buf[idx + len(close) :]
+                self._mode = "text"
+                self._skip_tag = ""
+                continue
+
+            if self._mode == "text":
+                speak_idx = self._buf.find(_SPEAK_OPEN)
+                block = _NON_SPEECH_OPEN_RE.search(self._buf)
+                block_idx = block.start() if block else -1
+                fence_idx = self._buf.find("```")
+                first = min(
+                    (i for i in (speak_idx, block_idx, fence_idx) if i != -1),
+                    default=-1,
+                )
+                if block_idx != -1 and block_idx == first:
+                    # Never treat `<speak>` examples inside dispatch/tool/log blocks as real speech.
+                    self._skip_tag = block.group(1).lower()
+                    self._buf = self._buf[block.end() :]
+                    self._mode = "skip"
+                    continue
+                if fence_idx != -1 and fence_idx == first:
+                    self._buf = self._buf[fence_idx + 3 :]
+                    self._fence_return = "text"
+                    self._mode = "fence"
+                    continue
+                if speak_idx == -1:
                     # Keep potential partial opening tag suffix (e.g. "<spe")
                     lt = self._buf.rfind("<")
                     self._buf = self._buf[lt:] if lt != -1 else ""
                     break
-                self._buf = self._buf[idx + len(_SPEAK_OPEN) :]
-                self._in_speak = True
+                self._buf = self._buf[speak_idx + len(_SPEAK_OPEN) :]
+                self._mode = "speak"
                 continue
 
             # Inside <speak>...</speak>
             close_idx = self._buf.find(_SPEAK_CLOSE)
+            block = _NON_SPEECH_OPEN_RE.search(self._buf)
+            block_idx = block.start() if block else -1
+            if block_idx != -1 and (close_idx == -1 or block_idx < close_idx):
+                # Malformed reply: the <speak> was never closed before a dispatch/tool block.
+                # Stop speaking here instead of reading the block body aloud.
+                segment = sanitize_for_speech(self._buf[:block_idx])
+                if segment:
+                    emitted.append(segment)
+                    self._emitted_count += 1
+                self._skip_tag = block.group(1).lower()
+                self._buf = self._buf[block.end() :]
+                self._mode = "skip"
+                continue
+
+            fence_idx = self._buf.find("```")
+            if fence_idx != -1 and (close_idx == -1 or fence_idx < close_idx):
+                segment = sanitize_for_speech(self._buf[:fence_idx])
+                if segment:
+                    emitted.append(segment)
+                    self._emitted_count += 1
+                self._buf = self._buf[fence_idx + 3 :]
+                self._fence_return = "speak"
+                self._mode = "fence"
+                continue
+
             if close_idx != -1:
                 safe = self._buf[:close_idx]
             else:
@@ -163,7 +312,7 @@ class SpeakStreamParser:
                         emitted.append(segment)
                         self._emitted_count += 1
                     self._buf = self._buf[close_idx + len(_SPEAK_CLOSE) :]
-                    self._in_speak = False
+                    self._mode = "text"
                     continue
 
                 segment = sanitize_for_speech(safe[:cut])
@@ -179,7 +328,7 @@ class SpeakStreamParser:
                     emitted.append(segment)
                     self._emitted_count += 1
                 self._buf = self._buf[close_idx + len(_SPEAK_CLOSE) :]
-                self._in_speak = False
+                self._mode = "text"
                 continue
 
             break
@@ -187,12 +336,19 @@ class SpeakStreamParser:
         return emitted
 
     def flush(self) -> list[str]:
-        if not self._in_speak:
-            self._buf = ""
-            return []
-        seg = sanitize_for_speech(self._buf)
+        """Flush at end of turn. Unclosed speech is spoken only when it still looks like speech."""
+        raw = self._buf
+        in_speak = self._mode == "speak"
         self._buf = ""
-        self._in_speak = False
+        self._mode = "text"
+        self._skip_tag = ""
+        self._fence_return = "text"
+        if not in_speak:
+            return []
+        # A long or multi-line tail is almost certainly notes/logs, not speech.
+        if len(raw) > 240 or "\n" in raw.strip():
+            return []
+        seg = sanitize_for_speech(raw)
         return [seg] if seg else []
 
 
@@ -226,6 +382,22 @@ class ClaudeTurnResult:
     stop_tts: bool = False
     approve_tool: bool = False
     deny_tool: bool = False
+
+
+def build_turn_result(session_id: str | None, full_text: str, spoken: list[str]) -> ClaudeTurnResult:
+    """Parse control tags out of a finished main-session reply."""
+    return ClaudeTurnResult(
+        session_id=session_id,
+        full_text=full_text,
+        spoken_segments=spoken,
+        dispatched_tasks=extract_dispatch_tasks(full_text),
+        aborted_tasks=extract_abort_tasks(full_text),
+        is_silent=bool(_SILENT_RE.search(full_text)) and not spoken,
+        is_wait=bool(_WAIT_RE.search(full_text)) and not spoken,
+        stop_tts=bool(_STOP_TTS_RE.search(full_text)),
+        approve_tool=bool(_APPROVE_TOOL_RE.search(full_text)),
+        deny_tool=bool(_DENY_TOOL_RE.search(full_text)),
+    )
 
 
 @dataclass
@@ -326,6 +498,34 @@ def resolve_persistent_session(
     return new_id, False
 
 
+async def _drain_stderr(stream: asyncio.StreamReader) -> str:
+    """Read stderr until EOF so the child never blocks on a full pipe; keep only the tail."""
+    tail = bytearray()
+    while chunk := await stream.read(65536):
+        tail += chunk
+        del tail[:-_STDERR_KEEP]
+    return tail.decode("utf-8", errors="replace").strip()
+
+
+async def _stderr_tail(task: asyncio.Task[str] | None) -> str:
+    if task is None:
+        return ""
+    try:
+        return await asyncio.wait_for(task, timeout=2.0)
+    except Exception:
+        return ""
+
+
+async def _kill_process(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    try:
+        proc.kill()
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+    except Exception:
+        pass
+
+
 class ClaudeMainSession:
     """Maintains a single persistent Claude Code CLI process (stream-json) across turns.
 
@@ -347,7 +547,10 @@ class ClaudeMainSession:
         session_name: str = "ambient-talk-dory",
         reset_session: bool = False,
         autocompact_pct: int = 0,
+        on_log: Callable[[str], None] | None = None,
     ) -> None:
+        self.on_log = on_log
+        self._stderr_task: asyncio.Task[str] | None = None
         self.autocompact_pct = autocompact_pct
         self.model = model
         self.system_prompt = system_prompt
@@ -431,6 +634,10 @@ class ClaudeMainSession:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            limit=_STREAM_LIMIT,
+        )
+        self._stderr_task = (
+            asyncio.create_task(_drain_stderr(self._proc.stderr)) if self._proc.stderr is not None else None
         )
         return self._proc
 
@@ -507,7 +714,15 @@ class ClaudeMainSession:
                 got_result = False
 
                 while True:
-                    raw_line = await proc.stdout.readline()
+                    try:
+                        raw_line = await proc.stdout.readline()
+                    except Exception as exc:
+                        # The stream is unusable now: drop the child so the next turn respawns.
+                        await _kill_process(proc)
+                        self._proc = None
+                        if self.on_log:
+                            self.on_log(f"claude main read failed: {type(exc).__name__}: {exc}"[:500])
+                        raise
                     if not raw_line:
                         break
                     line = raw_line.decode("utf-8", errors="replace").strip()
@@ -550,8 +765,8 @@ class ClaudeMainSession:
                 full_text = ("".join(assistant_chunks) or "".join(streamed_deltas)).strip()
 
                 if not got_result:
-                    stderr_data = (await proc.stderr.read()).decode("utf-8", errors="replace").strip()
                     rc = await proc.wait()
+                    stderr_data = await _stderr_tail(self._stderr_task)
                     self._proc = None
                     if self._cancel_requested or rc in (-15, 143, -9, 137):
                         return ClaudeTurnResult(
@@ -560,6 +775,8 @@ class ClaudeMainSession:
                             spoken_segments=[],
                             cancelled=True,
                         )
+                    if self.on_log:
+                        self.on_log(f"claude main exited unexpectedly ({rc}): {stderr_data[-500:]}")
                     raise RuntimeError(f"claude exited unexpectedly ({rc}): {stderr_data}")
 
                 if emitted_via_stream and not silent_mode:
@@ -746,32 +963,40 @@ class OpusTaskManager:
 
         tool_name = str(req.get("tool_name") or "")
         tool_input = req.get("input") if isinstance(req.get("input"), dict) else {}
+        verdict = await self._resolve_permission(task, request_id, tool_name, tool_input)
+        if verdict is None:
+            return
+        allow, deny_message = verdict
+        if allow:
+            await self._send_control_response(proc, request_id, allow=True, updated_input=tool_input)
+        else:
+            await self._send_control_response(proc, request_id, allow=False, deny_message=deny_message)
+
+    async def _resolve_permission(
+        self,
+        task: BackgroundTask,
+        request_id: str,
+        tool_name: str,
+        tool_input: dict[str, Any],
+    ) -> tuple[bool, str] | None:
+        """Apply the host policy (+ voice/TUI approval when needed).
+
+        Returns (allow, deny_message), or None when the task was aborted while waiting.
+        Shared by the Claude stream-json backend and the ACP backend.
+        """
         decision = classify_tool_permission(tool_name, tool_input)
 
         if decision.action == "allow":
-            await self._send_control_response(proc, request_id, allow=True, updated_input=tool_input)
-            return
+            return True, ""
 
         if decision.action == "deny":
             if self.on_permission_log:
                 self.on_permission_log(f"[PERM BLOCK] [{task.task_id}] {decision.detail} ({decision.reason})")
-            await self._send_control_response(
-                proc,
-                request_id,
-                allow=False,
-                deny_message=f"安全ポリシーによりブロックされました: {decision.reason}",
-            )
-            return
+            return False, f"安全ポリシーによりブロックされました: {decision.reason}"
 
         # decision.action == "ask" -> pause and request voice/TUI approval
         if self.on_permission_request is None:
-            await self._send_control_response(
-                proc,
-                request_id,
-                allow=False,
-                deny_message="承認ハンドラが未設定のため拒否しました。",
-            )
-            return
+            return False, "承認ハンドラが未設定のため拒否しました。"
 
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[bool] = loop.create_future()
@@ -808,28 +1033,20 @@ class OpusTaskManager:
             self._pending_futures.pop(task.task_id, None)
 
         if task.status == "aborted":
-            return
+            return None
 
         if approved:
             task.current_step = f"許可済: {decision.detail[:32]}"
             if self.on_update:
                 await self.on_update(task)
-            await self._send_control_response(proc, request_id, allow=True, updated_input=tool_input)
-        else:
-            task.current_step = f"拒否済: {decision.detail[:32]}"
-            if self.on_update:
-                await self.on_update(task)
-            await self._send_control_response(
-                proc,
-                request_id,
-                allow=False,
-                deny_message="ユーザーが実行を拒否しました。この操作は中止し、必要なら安全な代替案を簡潔に報告してください。",
-            )
-
-    async def _run_task(self, task: BackgroundTask) -> None:
+            return True, ""
+        task.current_step = f"拒否済: {decision.detail[:32]}"
         if self.on_update:
             await self.on_update(task)
+        return False, "ユーザーが実行を拒否しました。この操作は中止し、必要なら安全な代替案を簡潔に報告してください。"
 
+    def _build_guard(self, task: BackgroundTask) -> str:
+        """Instruction text appended to every background task (shared with the ACP backend)."""
         guard = (
             "これはバックグラウンドのサブエージェント作業です。完了したら結果を簡潔な日本語の要約（3行以内）で報告してください。\n"
             + (f"オーナーの Obsidian Vault は {self.obsidian_vault_dir} にあります。" if self.obsidian_vault_dir else "")
@@ -845,6 +1062,13 @@ class OpusTaskManager:
                 "\nまた、これは先回りの自律調査・準備タスクです。既存コードや外部サービスを破壊的に変更・送信せず、"
                 "調査・分析・下調べを中心に安全に進めてください。"
             )
+        return guard
+
+    async def _run_task(self, task: BackgroundTask) -> None:
+        if self.on_update:
+            await self.on_update(task)
+
+        guard = self._build_guard(task)
 
         cmd = [
             "claude",
@@ -866,6 +1090,8 @@ class OpusTaskManager:
         for extra_dir in self.add_dirs:
             cmd.extend(["--add-dir", extra_dir])
 
+        proc: asyncio.subprocess.Process | None = None
+        stderr_task: asyncio.Task[str] | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -873,11 +1099,13 @@ class OpusTaskManager:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                limit=_STREAM_LIMIT,
             )
             self._procs[task.task_id] = proc
             assert proc.stdin is not None
             assert proc.stdout is not None
             assert proc.stderr is not None
+            stderr_task = asyncio.create_task(_drain_stderr(proc.stderr))
 
             init_msg = json.dumps(
                 {"type": "user", "message": {"role": "user", "content": task.goal}},
@@ -929,7 +1157,7 @@ class OpusTaskManager:
             except asyncio.TimeoutError:
                 proc.terminate()
                 rc = await proc.wait()
-            stderr_data = (await proc.stderr.read()).decode("utf-8", errors="replace").strip()
+            stderr_data = await _stderr_tail(stderr_task)
 
             if task.status == "aborted":
                 return
@@ -943,12 +1171,20 @@ class OpusTaskManager:
                 task.status = "failed"
                 task.current_step = f"error (exit {rc})"
                 task.result_text = stderr_data or f"exit code {rc}"
+                if self.on_permission_log:
+                    self.on_permission_log(f"task {task.task_id} failed (exit {rc}): {stderr_data[-500:]}")
         except Exception as exc:
             task.status = "failed"
             task.current_step = "exception"
             task.result_text = str(exc)
             task.finished_at = time.monotonic()
+            if self.on_permission_log:
+                self.on_permission_log(f"task {task.task_id} failed: {type(exc).__name__}: {exc}"[:500])
         finally:
+            if proc is not None:
+                await _kill_process(proc)
+            if stderr_task is not None and not stderr_task.done():
+                stderr_task.cancel()
             self._procs.pop(task.task_id, None)
             fut = self._pending_futures.pop(task.task_id, None)
             if fut is not None and not fut.done():

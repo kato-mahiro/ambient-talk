@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import random
 import re
 import threading
 import time
@@ -21,7 +22,7 @@ import sounddevice as sd
 _CLAUSE_BREAK_RE = re.compile(r"[。！？!?、\n]")
 
 
-def split_sentences(text: str, *, min_chars: int = 12) -> list[str]:
+def split_sentences(text: str, *, min_chars: int = 28) -> list[str]:
     """Split text at punctuation while keeping clauses >= min_chars so TTS never stutters."""
     s = text.strip()
     if not s:
@@ -36,7 +37,7 @@ def split_sentences(text: str, *, min_chars: int = 12) -> list[str]:
                 out.append(tail)
             break
         cut = m.end()
-        if len(s) - cut < 6:
+        if len(s) - cut < 12:
             tail = s[start:].strip()
             if tail:
                 out.append(tail)
@@ -230,14 +231,26 @@ class TtsPlayer:
         self._stop_event = threading.Event()
         self._speaking = False
         self._last_ended_at = 0.0
+        self._speaking_since = 0.0  # start of the current continuous speech run (barge-in grace)
+        self._cached_clips: dict[str, list[tuple[str, np.ndarray, int]]] = {}
 
     @property
     def is_speaking(self) -> bool:
         return self._speaking
 
     @property
+    def has_pending(self) -> bool:
+        """True while playing or while sentences are still queued for synthesis/playback."""
+        return self._speaking or not self._text_queue.empty() or not self._audio_queue.empty()
+
+    @property
     def last_ended_at(self) -> float:
         return self._last_ended_at
+
+    @property
+    def speaking_since(self) -> float:
+        """Monotonic start of the current speech run (sentence gaps < 1s count as one run)."""
+        return self._speaking_since
 
     async def start(self) -> bool:
         try:
@@ -261,6 +274,47 @@ class TtsPlayer:
         self._synth_task = None
         self._play_task = None
         await self.client.close()
+
+    async def warm_cache(self, phrases_by_category: dict[str, list[str]]) -> int:
+        """Pre-synthesize short filler phrases in parallel into memory for 0ms playback."""
+        if not self.available:
+            return 0
+
+        async def _synth_one(phrase: str) -> tuple[str, np.ndarray, int] | None:
+            try:
+                if hasattr(self.client, "synthesize_pcm"):
+                    samples, sr = await self.client.synthesize_pcm(phrase)
+                else:
+                    wav_bytes = await self.client.synthesize(phrase)
+                    samples, sr = _decode_wav_mono_float32(wav_bytes)
+                if samples.size == 0:
+                    return None
+                if self._normalize:
+                    samples = normalize_pcm(samples)
+                return (phrase, samples, sr)
+            except Exception:
+                return None
+
+        loaded = 0
+        for cat, phrases in phrases_by_category.items():
+            results = await asyncio.gather(*(_synth_one(p) for p in phrases))
+            clips = [r for r in results if r is not None]
+            if clips:
+                self._cached_clips[cat] = clips
+                loaded += len(clips)
+        return loaded
+
+    async def enqueue_cached(self, category: str) -> str | None:
+        """Queue a pre-synthesized filler clip directly for playback (0ms synthesis)."""
+        clips = self._cached_clips.get(category)
+        if not clips:
+            return None
+        last = getattr(self, "_last_cached_phrase", None)
+        candidates = [c for c in clips if c[0] != last] if len(clips) > 1 else clips
+        phrase, samples, sr = random.choice(candidates)
+        self._last_cached_phrase = phrase
+        await self._audio_queue.put((self._generation, phrase, samples, sr, None))
+        return phrase
 
     async def enqueue(self, text: str) -> None:
         if not text.strip():
@@ -309,6 +363,9 @@ class TtsPlayer:
         total = len(samples)
         self._play_frac = 0.0
         block = 1024
+        now = time.monotonic()
+        if now - self._last_ended_at > 1.0 or self._speaking_since <= 0.0:
+            self._speaking_since = now
         self._speaking = True
         try:
             with sd.OutputStream(samplerate=samplerate, channels=1, dtype="float32", blocksize=block) as stream:

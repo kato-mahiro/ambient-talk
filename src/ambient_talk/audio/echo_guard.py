@@ -137,6 +137,38 @@ class EchoGuard:
                 best = max(best, _contiguous_echo_overlap(hk, rec.kana_norm))
         return round(best, 3)
 
+    def fuzzy_echo_similarity(self, raw_text: str, kana_text: str = "", *, now: float | None = None) -> float:
+        """Best fuzzy (STT-misheard tolerant) match of a short partial against recent AI speech.
+
+        Slides a window of the partial's length (+-1) over recent spoken kana/raw text and returns the
+        best SequenceMatcher ratio. Catches echoes where STT garbled a few characters
+        (e.g. 'うん、今日' for 'うん、再起動') that the strict contiguous check misses.
+        """
+        ts = time.monotonic() if now is None else now
+        self._prune(ts)
+        if not self._spoken:
+            return 0.0
+        h_raw = _normalize(raw_text)
+        cands = [(h_raw, "raw")] if h_raw else []
+        for hk in _kana_variants(kana_text or to_hiragana_reading(raw_text)):
+            if hk:
+                cands.append((hk, "kana"))
+        best = 0.0
+        for h, kind in cands:
+            n = len(h)
+            if n < 3 or n > 40:
+                continue
+            for rec in self._spoken:
+                src = rec.raw_norm if kind == "raw" else rec.kana_norm
+                for w in (n - 1, n, n + 1):
+                    if w < 2 or w > len(src):
+                        continue
+                    for i in range(0, len(src) - w + 1):
+                        r = SequenceMatcher(None, h, src[i : i + w], autojunk=False).ratio()
+                        if r > best:
+                            best = r
+        return round(best, 3)
+
     def check(
         self,
         *,

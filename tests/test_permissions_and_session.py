@@ -112,8 +112,11 @@ async def test_voice_permission_approval_flow_and_owner_guard(tmp_path: Path):
     orch.tts.enqueue = AsyncMock()  # type: ignore[method-assign]
 
     # Safety guard checks
-    tv_faces = [{"face_id": "face_owner", "is_owner_face": True, "mouth_moving": False}]
+    tv_faces = [{"face_id": "face_001", "is_owner_face": False, "mouth_moving": False}]
     assert orch._is_owner_voice_authorized(tv_faces, is_manual=False)[0] is False
+
+    owner_quiet = [{"face_id": "face_owner", "is_owner_face": True, "mouth_moving": False}]
+    assert orch._is_owner_voice_authorized(owner_quiet, is_manual=False)[0] is True
 
     bystander_faces = [
         {"face_id": "face_owner", "is_owner_face": True, "mouth_moving": False},

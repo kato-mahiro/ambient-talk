@@ -69,7 +69,57 @@ def test_claude_tag_extraction_and_sanitization():
         DispatchedSpec(goal="認証モジュールのリファクタリングを実装する", model="opus"),
     ]
     assert extract_abort_tasks(raw) == ["t01"]
-    assert sanitize_for_speech("```python\nprint(1)\n```\nテスト`abc`です") == "テストabcです"
+    assert sanitize_for_speech("```python\nprint(1)\n```\nテスト`abc`です") == "テスト です"
+
+
+def test_extract_speak_segments_ignores_speak_examples_inside_dispatch():
+    raw = (
+        "<speak>うん、わかったよ。</speak>"
+        '<dispatch_task model="sonnet">'
+        "【調査】1. 特に <speak> タグの抽出（grep -rn 'speak' src/ambient_talk/ | head -60）。\n"
+        "2. 現状、<speak>...</speak> の中身だけを読む。\n"
+        "</dispatch_task>"
+    )
+    assert extract_speak_segments(raw) == ["うん、わかったよ。"]
+
+
+def test_speak_stream_parser_skips_quoted_examples_in_dispatch():
+    raw = (
+        "<speak>うん、わかったよ。</speak>"
+        '<dispatch_task model="sonnet">'
+        "【手順】1. <speak> の中身を確認。\n"
+        "2. <speak>...</speak> は例示。\n"
+        "</dispatch_task>"
+        "<speak>またあとでね。</speak>"
+    )
+    parser = SpeakStreamParser()
+    out: list[str] = []
+    for i in range(0, len(raw), 9):
+        out.extend(parser.feed(raw[i : i + 9]))
+    out.extend(parser.flush())
+    assert out == ["うん、わかったよ。", "またあとでね。"]
+
+
+def test_speak_stream_parser_stops_unclosed_speak_before_dispatch():
+    raw = (
+        '<speak>うん、わかったよ。<dispatch_task model="sonnet">'
+        "grep -rn foo src/ambient_talk/ を実行する。ログを確認。"
+        "</dispatch_task>"
+    )
+    parser = SpeakStreamParser()
+    out: list[str] = []
+    for i in range(0, len(raw), 5):
+        out.extend(parser.feed(raw[i : i + 5]))
+    out.extend(parser.flush())
+    assert out == ["うん、わかったよ。"]
+
+
+def test_speak_stream_parser_drops_structured_unclosed_tail():
+    parser = SpeakStreamParser()
+    out = parser.feed("<speak>1. 手順その1、2. 手順その2\n- 箇条書き\n")
+    out.extend(parser.flush())
+    assert out == []
+
 
 
 def test_tts_split_sentences():
