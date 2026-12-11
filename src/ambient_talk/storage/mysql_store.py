@@ -7,7 +7,7 @@ from typing import Any
 
 import aiomysql
 
-from ..clients.jev import JevScores
+from ..agents.jev import JevScores
 from ..config import Settings
 
 

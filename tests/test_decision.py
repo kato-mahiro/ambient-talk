@@ -1,8 +1,8 @@
 """Unit tests for Jev score-to-action routing and single-parameter threshold tuning."""
 
-from ambient_talk.clients.jev import JevScores
+from ambient_talk.agents.decision import decide_action
+from ambient_talk.agents.jev import JevScores
 from ambient_talk.config import Settings
-from ambient_talk.pipeline.decision import decide_action
 
 
 def _scores(**kwargs) -> JevScores:

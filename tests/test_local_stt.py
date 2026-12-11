@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from ambient_talk.audio.local_stt import TARGET_SAMPLE_RATE, LocalSttShadow
+from ambient_talk.stt.local_shadow import TARGET_SAMPLE_RATE, LocalSttShadow
 from ambient_talk.config import Settings
 
 

@@ -1,0 +1,167 @@
+"""CLI entrypoint for ambient-talk (run, check, stt-test, cam-test, asd-test, jev-test, tts-test)."""
+
+from __future__ import annotations
+
+import os
+import sys
+
+os.environ.setdefault("GLOG_minloglevel", "2")
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+if sys.platform == "linux":
+    os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
+    if os.path.exists(os.path.expanduser("~/.config/pipewire/pipewire.conf.d/60-ambient-echo-cancel.conf")):
+        os.environ.setdefault("PULSE_SOURCE", "ambient_aec_source")
+
+import argparse
+import asyncio
+
+from ..config import load_settings
+from ..tui.app import AmbientDebugApp
+from ..tui.face import AmbientFaceApp
+from .check import _check_all
+from .db_commands import _run_db_recent, _run_db_search
+from .diag_audio import _run_jev_test, _run_stt_test, _run_tts_test
+from .diag_camera import _run_asd_test, _run_cam_test
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="ambient-talk")
+    sub = parser.add_subparsers(dest="command")
+
+    run_p = sub.add_parser("run", help="Launch Ambient Talk debug & monitoring TUI (MVP)")
+    run_p.add_argument("--device", type=int, default=None, help="Audio input device index")
+    run_p.add_argument("--camera", type=int, default=None, help="Camera index (default: 0)")
+    run_p.add_argument("--no-camera", action="store_true", help="Disable camera perception")
+    run_p.add_argument("--no-mic", action="store_true", help="Disable live mic / Soniox input")
+    run_p.add_argument("--use-jev", action="store_true", help="Enable Jev pre-filter before Claude")
+    run_p.add_argument("--no-jev", action="store_true", help="Direct Claude decision mode (default)")
+    run_p.add_argument("--session", type=str, default=None, help="Fixed Claude session UUID or display name to resume")
+    run_p.add_argument("--new-session", action="store_true", help="Reset saved persistent Claude session and start a new one")
+    run_p.add_argument("--face", action="store_true", help="Conversation face view (big animated eyes + chat transcript) instead of the debug TUI")
+    run_p.add_argument("--workspace", type=str, default=None, help="Dedicated Claude workspace folder (default: ~/.ambient-talk)")
+
+    check_p = sub.add_parser("check", help="Run environment and API connectivity checks")
+    check_p.add_argument("--skip-claude", action="store_true")
+
+    stt_p = sub.add_parser("stt-test", help="Live mic -> Soniox transcription with diarization & RAW/KANA")
+    stt_p.add_argument("--device", type=int, default=None, help="Audio input device index")
+    stt_p.add_argument("--list-devices", action="store_true", help="List available input audio devices")
+
+    cam_p = sub.add_parser("cam-test", help="Live camera -> face ID, gaze, mouth, distance test")
+    cam_p.add_argument("--camera", type=int, default=None, help="Camera index (default: 0)")
+    cam_p.add_argument("--fps", type=float, default=None, help="Target FPS (default: 8.0)")
+    cam_p.add_argument("--enroll-owner", action="store_true", help="Register owner face (face_owner)")
+    cam_p.add_argument("--no-preview", action="store_true", help="Disable OpenCV preview window")
+    cam_p.add_argument("--list", action="store_true", dest="list_ids", help="List stored face IDs")
+    cam_p.add_argument("--pin", nargs=2, metavar=("FACE_ID", "NAME"), help="Pin a face ID with a name")
+
+    asd_p = sub.add_parser("asd-test", help="Live Camera + Mic -> LR-ASD ONNX active speaker test")
+    asd_p.add_argument("--camera", type=int, default=None, help="Camera index (default: 0)")
+    asd_p.add_argument("--device", type=int, default=None, help="Audio input device index")
+    asd_p.add_argument("--window", type=float, default=0.6, help="AV window seconds (default: 0.6)")
+    asd_p.add_argument("--threshold", type=float, default=0.0, help="Speaking logit threshold (default: 0.0)")
+    asd_p.add_argument("--hold", type=float, default=1.0, help="Hold SPEAKING seconds after speech ends (default: 1.0)")
+    asd_p.add_argument("--no-preview", action="store_true", help="Disable OpenCV preview window")
+
+    jev_p = sub.add_parser("jev-test", help="Live Camera + Soniox diarization -> Jev decision test")
+    jev_p.add_argument("--device", type=int, default=None, help="Audio input device index")
+    jev_p.add_argument("--camera", type=int, default=None, help="Camera index (default: 0)")
+    jev_p.add_argument("--no-camera", action="store_true", help="Run without camera input")
+    jev_p.add_argument("--preview", action="store_true", help="Show OpenCV camera preview window")
+    jev_p.add_argument("--address-threshold", type=float, default=None, help="Override address_threshold (default: 0.65)")
+    jev_p.add_argument("--proactive-threshold", type=float, default=None, help="Override proactive_threshold (default: 0.70)")
+
+    db_recent_p = sub.add_parser("db-recent", help="Fetch recent utterance logs from MySQL 8")
+    db_recent_p.add_argument("--minutes", type=int, default=10, help="Lookback window in minutes (default: 10)")
+    db_recent_p.add_argument("--limit", type=int, default=30, help="Max rows to return (default: 30)")
+
+    db_search_p = sub.add_parser("db-search", help="Full-text search utterance logs in MySQL 8")
+    db_search_p.add_argument("query", help="Search keyword (kanji or hiragana)")
+    db_search_p.add_argument("--limit", type=int, default=15, help="Max rows to return (default: 15)")
+
+    tts_p = sub.add_parser("tts-test", help="Benchmark and listen to TTS (Vercel AI Gateway ElevenLabs Flash / Supertonic / Kokoro)")
+    tts_p.add_argument("text", nargs="?", default="はーい、ドリーだよ！子どもの教育にAIを使うのは、すごくいいテーマだね。", help="Japanese text to speak")
+    tts_p.add_argument("--backend", choices=("gateway", "supertonic", "kokoro"), default=None, help="TTS backend (default: gateway)")
+    tts_p.add_argument("--voice", type=str, default=None, help="Voice preset (yui, morioki, otani, chris, brian, alice, jessica, rachel) or raw ID")
+    tts_p.add_argument("--compare", action="store_true", help="Play all gateway voice presets back-to-back")
+    tts_p.add_argument("--speed", type=float, default=None, help="Speech speed scale (default: 1.08)")
+    tts_p.add_argument("--steps", type=int, default=None, help="Supertonic synthesis steps (2..8, default: 4)")
+    tts_p.add_argument("--no-play", action="store_true", help="Synthesize only without audio playback")
+
+    args = parser.parse_args()
+    settings = load_settings()
+
+    if args.command == "run":
+        use_jev_override: bool | None = True if args.use_jev else (False if args.no_jev else None)
+        app_cls = AmbientFaceApp if args.face else AmbientDebugApp
+        app = app_cls(
+            settings,
+            use_camera=not args.no_camera,
+            use_mic=not args.no_mic,
+            use_jev=use_jev_override,
+            workspace_dir=args.workspace,
+            claude_session_id=args.session,
+            reset_session=args.new_session,
+            mic_device=args.device,
+            camera_index=args.camera,
+        )
+        app.run()
+    elif args.command == "stt-test":
+        try:
+            asyncio.run(_run_stt_test(settings, device=args.device, list_devices=args.list_devices))
+        except KeyboardInterrupt:
+            print("\n終了しました。")
+    elif args.command == "cam-test":
+        _run_cam_test(
+            settings,
+            camera=settings.camera_index if args.camera is None else args.camera,
+            fps=settings.camera_fps if args.fps is None else args.fps,
+            enroll_owner=args.enroll_owner,
+            list_ids=args.list_ids,
+            pin=args.pin,
+            preview=not args.no_preview,
+        )
+    elif args.command == "asd-test":
+        _run_asd_test(
+            settings,
+            camera=settings.camera_index if args.camera is None else args.camera,
+            device=args.device,
+            window_sec=args.window,
+            threshold=args.threshold,
+            hold_sec=args.hold,
+            preview=not args.no_preview,
+        )
+    elif args.command == "jev-test":
+        try:
+            asyncio.run(
+                _run_jev_test(
+                    settings,
+                    device=args.device,
+                    camera=settings.camera_index if args.camera is None else args.camera,
+                    use_camera=not args.no_camera,
+                    preview=args.preview,
+                    address_threshold=args.address_threshold,
+                    proactive_threshold=args.proactive_threshold,
+                )
+            )
+        except KeyboardInterrupt:
+            print("\n終了しました。")
+    elif args.command == "db-recent":
+        asyncio.run(_run_db_recent(settings, minutes=args.minutes, limit=args.limit))
+    elif args.command == "db-search":
+        asyncio.run(_run_db_search(settings, query=args.query, limit=args.limit))
+    elif args.command == "tts-test":
+        asyncio.run(
+            _run_tts_test(
+                settings,
+                text=args.text,
+                backend=args.backend,
+                voice=args.voice,
+                speed=args.speed,
+                steps=args.steps,
+                play=not args.no_play,
+                compare_voices=args.compare,
+            )
+        )
+    else:
+        asyncio.run(_check_all(settings, skip_claude=getattr(args, "skip_claude", False)))

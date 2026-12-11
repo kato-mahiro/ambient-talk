@@ -8,12 +8,13 @@ from pathlib import Path
 
 import pytest
 
-from ambient_talk.clients import acp
-from ambient_talk.clients.acp import (
-    AcpTaskManager,
+from ambient_talk.agents.acp_session import AcpMainSession
+from ambient_talk.agents.acp_tasks import AcpTaskManager
+from ambient_talk.agents.acp_transport import (
     AcpUnsafeConfigError,
     acp_tool_to_host,
     build_agent_launch,
+    opencode_no_tools_config,
 )
 
 FAKE = Path(__file__).with_name("fake_acp_agent.py")
@@ -172,7 +173,7 @@ async def test_abort_while_waiting_for_approval(tmp_path, monkeypatch):
 
 
 def test_module_exports_backend_name():
-    assert acp.AcpTaskManager.backend_name == "acp"
+    assert AcpTaskManager.backend_name == "acp"
 
 
 # ---- orchestrator wiring -------------------------------------------------------------
@@ -221,7 +222,7 @@ def test_default_main_stays_claude(tmp_path):
 def test_acp_main_selected(tmp_path, monkeypatch):
     monkeypatch.delenv("OPENCODE_CONFIG_CONTENT", raising=False)
     orch = _orch(tmp_path, main_backend="acp", acp_command="opencode acp", acp_model="opencode-go/x")
-    assert isinstance(orch.claude_main, acp.AcpMainSession)
+    assert isinstance(orch.claude_main, AcpMainSession)
     assert orch.claude_main.model == "opencode-go/x"
     assert orch.main_model_label == "acp:opencode-go/x"
     rules = json.loads(orch.claude_main.env["OPENCODE_CONFIG_CONTENT"])["permissions"]
@@ -244,7 +245,7 @@ def _main_session(tmp_path, monkeypatch, scenario, **kw):
     log = tmp_path / "main.log"
     monkeypatch.setenv("FAKE_ACP_SCENARIO", scenario)
     monkeypatch.setenv("FAKE_ACP_LOG", str(log))
-    sess = acp.AcpMainSession(
+    sess = AcpMainSession(
         FAKE_CMD,
         system_prompt="SYSTEM-RULES",
         cwd=tmp_path,
@@ -261,7 +262,7 @@ def _logged(log):
 
 
 def test_opencode_main_gets_deny_all_overlay():
-    _, env = build_agent_launch("opencode acp", base_env={}, overlay=acp.opencode_no_tools_config())
+    _, env = build_agent_launch("opencode acp", base_env={}, overlay=opencode_no_tools_config())
     rules = json.loads(env["OPENCODE_CONFIG_CONTENT"])["permissions"]
     assert rules == [{"action": "*", "resource": "*", "effect": "deny"}]
 

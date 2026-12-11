@@ -38,17 +38,20 @@ flowchart LR
 
 主なコード（`src/ambient_talk/`）:
 
-- `cli.py` … エントリポイント（`run` / `check` / 各種 `*-test` / `db-recent` / `db-search`）
-- `runtime/orchestrator.py` … 全体の制御（ACTIVE/SLEEP、割り込み停止、応答判定、承認の受け付け）
-- `clients/` … `soniox.py`（STT）、`claude.py`（メイン会話と裏タスク管理）、`permissions.py`（操作の許可/確認/禁止判定）、`gateway_tts.py` 他（TTS）、`workspace.py`（専用ワークスペースの生成）
-- `perception/` … 顔 ID・視線・口（`face.py`）、LR-ASD（`asd.py`）、顔登録（`registry.py`）、モデル自動 DL（`models.py`）
-- `audio/` … `echo_guard.py`（自分の声の拾い戻し除去）、`tts_player.py`（先読み再生・音量正規化・即停止）
+- `config.py` / `reading.py` … 設定（`.env` / 環境変数）と SudachiPy のひらがな読み変換
+- `cli/` … エントリポイント（`__init__.py`）、ヘルスチェック（`check.py`）、DB 検索（`db_commands.py`）、診断コマンド（`diag_audio.py`, `diag_camera.py`）
+- `runtime/` … 実行時制御。`orchestrator.py`（全体制御）、`speech_io.py`（STT/スリープ復帰）、`turn_handler.py`（発話処理と応答）、`barge_in.py`（割り込み・相槌・フィラー）、`approval.py`（承認・確認フロー）、`subagents.py`（裏タスク管理）、`report_arbiter.py`（報告タイミング調停）
+- `stt/` … 音声認識。`soniox.py`、`elevenlabs.py`、`local_shadow.py`（ローカル影 STT）、`wake_monitor.py`（SLEEP 中の呼びかけ監視）
+- `tts/` … 音声合成・出力。`player.py`（先読み再生・音量正規化・進捗追跡）、`gateway.py` / `supertonic.py` / `kokoro.py` / `voicevox.py`、`echo_guard.py`（自己発話エコー除去）、`sound_cues.py`（効果音）
+- `agents/` … 頭脳と裏エージェント。`protocol.py`（`<speak>` 等のプロトコル解析）、`claude_session.py` / `claude_tasks.py`（Claude Code）、`acp_transport.py` / `acp_session.py` / `acp_tasks.py`（ACP/OpenCode）、`permissions.py`（操作の許可/確認/禁止判定）、`workspace.py`（専用ワークスペース生成）、`jev.py` / `decision.py`（Jev 事前フィルタ）
+- `perception/` … 顔 ID・視線・口（`face.py`）、LR-ASD（`asd.py`）、顔登録（`registry.py`）、カメラワーカー（`camera_worker.py`）、モデル自動 DL（`models.py`）
 - `storage/mysql_store.py` … 発話ログ（`sql/init.sql` がスキーマ）
 - `tui/` … デバッグ TUI（`app.py`）と表情画面（`face.py`, `face_art.py`）
+- `tools/` … 補助ツール（`astrology.py`, `stt_compare.py`）
 
 ## 必要な環境
 
-- Linux（PipeWire + WirePlumber が動いていること。Omarchy / Arch で動作確認。X11 互換の `xcb` で Qt を使う）
+- Linux（PipeWire + WirePlumber 環境で動作確認済み）または macOS（イヤホンまたは OS のボイスアイソレーション併用推奨）
 - Python 3.12（`>=3.12,<3.13`）と [uv](https://docs.astral.sh/uv/)
 - Docker + Docker Compose（MySQL 8.4、任意で VOICEVOX 用）。自前の MySQL 8 でも可（ngram パーサ必須）
 - Web カメラ（顔・口の認識用。`--no-camera` でカメラなしも可）とマイク・スピーカー
@@ -152,7 +155,7 @@ systemctl --user restart pipewire pipewire-pulse wireplumber   # 設定の反映
 pactl list short sources | grep ambient_aec_source               # 出ていれば成功
 ```
 
-このファイルがあると、ambient-talk は自動で `PULSE_SOURCE=ambient_aec_source` を設定し、入力に AEC 済みマイクを選びます（`cli.py` / `clients/soniox.py`）。ファイルが無い場合は既定のマイクをそのまま使うため、スピーカー使用時は自己応答しやすくなります（イヤホンなら不要）。
+このファイルがあると、ambient-talk は自動で `PULSE_SOURCE=ambient_aec_source` を設定し、入力に AEC 済みマイクを選びます（`cli/__init__.py` / `stt/soniox.py`）。ファイルが無い場合は既定のマイクをそのまま使うため、スピーカー使用時は自己応答しやすくなります（イヤホンなら不要）。
 
 ## 起動方法
 
@@ -170,8 +173,6 @@ uv run ambient-talk run --face     # 会話用の表情画面（大きな目の�
 - `--workspace DIR` … Claude の専用ワークスペース
 
 TUI のキー: `Ctrl+M` スリープ/アクティブ切替、`Ctrl+S` TTS 停止、`Ctrl+Y` / `Ctrl+N` 承認 / 拒否、`Ctrl+↑/↓` 話しかけ閾値、`Ctrl+←/→` ASD 閾値、`Ctrl+Q` 終了。
-
-常駐運用の再起動は `scripts/restart.sh`（既存の `ambient-talk run` を停止して同じ方法で起動し直す。ログは `logs/`）。
 
 動作確認用コマンド: `check`、`stt-test`、`cam-test`、`asd-test`、`jev-test`、`tts-test`。過去の発話は `db-recent --minutes 10` と `db-search "キーワード"`。
 
@@ -206,7 +207,7 @@ uv run ruff check .
 | 割り込み停止が効かない / 効きすぎる | オーナー登録（`cam-test --enroll-owner`）の有無、`BARGE_IN_MIN_CHARS`、`BARGE_IN_ON_OWNER_MOUTH` を調整 |
 | 承認が通らない | 短く「いいよ」/「だめ」と言う、または `Ctrl+Y`/`Ctrl+N`。質問調の発話は承認として扱われません |
 | Claude が起動しない | `claude` が PATH にありログイン済みか。`ambient-talk check` で確認 |
-| ログの場所 | `logs/ambient-talk.log`（アプリ）、`logs/restart.log`（再起動スクリプト） |
+| ログの場所 | `logs/ambient-talk.log`（アプリ） |
 
 ## セキュリティ・プライバシー
 

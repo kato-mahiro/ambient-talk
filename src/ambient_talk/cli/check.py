@@ -1,0 +1,148 @@
+"""Environment and API connectivity checks (`ambient-talk check`)."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import aiomysql
+
+from ..agents.claude_session import run_claude_probe
+from ..agents.jev import JevClient
+from ..config import Settings
+from ..reading import to_hiragana_reading
+from ..stt.soniox import probe_soniox
+from ..tts.gateway import GatewayTtsClient
+from ..tts.kokoro import KokoroTtsClient
+from ..tts.supertonic import SupertonicTtsClient
+from ..tts.voicevox import VoicevoxClient
+
+
+async def _check_all(settings: Settings, *, skip_claude: bool = False) -> None:
+    print("=== Ambient Talk Environment & Connectivity Check ===\n")
+
+    # 1. Reading converter (local SudachiPy -> full hiragana pair)
+    sample = "人気のない市場で大きい自信が来たら"
+    t0 = time.perf_counter()
+    kana = to_hiragana_reading(sample)
+    ms = (time.perf_counter() - t0) * 1000
+    print(f"[OK]   Reading (SudachiPy): {sample} / {kana} ({ms:.0f}ms)")
+
+    # 2. Soniox Real-time WebSocket
+    if not settings.soniox_api_key:
+        print("[SKIP] Soniox: SONIOX_API_KEY is empty in .env")
+    else:
+        for candidate in (settings.soniox_model, "stt-rt-v4", "stt-rt-preview"):
+            try:
+                t0 = time.perf_counter()
+                res = await probe_soniox(
+                    settings.soniox_api_key,
+                    ws_url=settings.soniox_ws_url,
+                    model=candidate,
+                )
+                ms = (time.perf_counter() - t0) * 1000
+                msgs = res.get("messages", [])
+                err = next((m for m in msgs if m.get("error_code")), None)
+                if err:
+                    print(f"[WARN] Soniox ({candidate}): {err.get('error_code')} {err.get('error_message')}")
+                    continue
+                print(f"[OK]   Soniox ({candidate}): handshake & stream OK ({ms:.0f}ms, msgs={len(msgs)})")
+                break
+            except Exception as exc:
+                print(f"[FAIL] Soniox ({candidate}): {exc}")
+                break
+
+    # 3. Jev (Vercel AI Gateway)
+    if not settings.ai_gateway_api_key:
+        print("[SKIP] Jev (Vercel AI Gateway): AI_GATEWAY_API_KEY is empty in .env")
+    else:
+        try:
+            t0 = time.perf_counter()
+            jev = JevClient(settings.ai_gateway_api_key, settings.jev_endpoint, settings.jev_model)
+            scores = await jev.evaluate(
+                {
+                    "context": {"location": "home_desk", "snr_db": 25.0},
+                    "faces": [{"face_id": "face_owner", "looking_at_cam": True, "mouth_moving": True}],
+                    "audio": {
+                        "speaker_label": "S1",
+                        "speaker_label_scope": "ephemeral_session_only",
+                    },
+                    "recent_turns": [],
+                    "current_utterance": {"raw": "今日の予定を教えて", "kana": "きょうのよていをおしえて"},
+                }
+            )
+            ms = (time.perf_counter() - t0) * 1000
+            print(
+                f"[OK]   Jev: addressed={scores.is_addressed:.2f} complete={scores.is_turn_complete:.2f} "
+                f"log={scores.is_meaningful_log:.2f} proactive={scores.needs_proactive_action:.2f} ({ms:.0f}ms)"
+            )
+        except Exception as exc:
+            print(f"[FAIL] Jev: {exc}")
+
+    # 4. TTS (Vercel AI Gateway Cloud TTS / Supertonic-3 / Kokoro / VOICEVOX)
+    try:
+        t0 = time.perf_counter()
+        backend = settings.tts_backend.lower()
+        if backend == "gateway" and settings.ai_gateway_api_key:
+            gw = GatewayTtsClient(
+                settings.ai_gateway_api_key,
+                endpoint=settings.gateway_tts_url,
+                model=settings.gateway_tts_model,
+                voice=settings.gateway_tts_voice,
+                output_format=settings.gateway_tts_format,
+            )
+            ver = await gw.version()
+            await gw.close()
+        elif backend == "voicevox":
+            vv = VoicevoxClient(settings.voicevox_url, settings.voicevox_speaker_id)
+            ver = await vv.version()
+            await vv.close()
+        elif backend == "kokoro":
+            kk = KokoroTtsClient(models_dir=Path(settings.models_dir), voice=settings.kokoro_voice)
+            ver = await kk.version()
+        else:
+            st = SupertonicTtsClient(
+                models_dir=Path(settings.models_dir),
+                voice=settings.supertonic_voice,
+                total_steps=settings.supertonic_steps,
+            )
+            ver = await st.version()
+        ms = (time.perf_counter() - t0) * 1000
+        print(f"[OK]   TTS ({settings.tts_backend}): {ver} ({ms:.0f}ms)")
+    except Exception as exc:
+        print(f"[WARN] TTS ({settings.tts_backend}): not ready ({exc})")
+
+    # 5. MySQL 8
+    try:
+        t0 = time.perf_counter()
+        conn = await aiomysql.connect(
+            host=settings.mysql_host,
+            port=settings.mysql_port,
+            user=settings.mysql_user,
+            password=settings.mysql_password,
+            db=settings.mysql_database,
+            connect_timeout=3,
+        )
+        async with conn.cursor() as cur:
+            await cur.execute("SHOW TABLES")
+            tables = [row[0] for row in await cur.fetchall()]
+        conn.close()
+        ms = (time.perf_counter() - t0) * 1000
+        print(f"[OK]   MySQL 8: connected, tables={tables} ({ms:.0f}ms)")
+    except Exception as exc:
+        print(f"[WARN] MySQL 8 ({settings.mysql_host}:{settings.mysql_port}): not reachable yet ({exc})")
+
+    # 6. Claude Code CLI
+    if skip_claude:
+        print("[SKIP] Claude Code CLI: skipped by flag")
+    else:
+        try:
+            t0 = time.perf_counter()
+            res = await run_claude_probe(model=settings.claude_main_model)
+            ms = (time.perf_counter() - t0) * 1000
+            print(
+                f"[OK]   Claude Code ({settings.claude_main_model}): "
+                f"session={res.session_id} spoken={res.spoken_segments} ({ms:.0f}ms)"
+            )
+        except Exception as exc:
+            print(f"[FAIL] Claude Code: {exc}")

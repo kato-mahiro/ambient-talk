@@ -33,8 +33,8 @@ import numpy as np
 import sounddevice as sd
 import websockets
 
-from ..audio.local_stt import LocalSttShadow
-from ..clients.soniox import (
+from ..stt.local_shadow import LocalSttShadow
+from ..stt.soniox import (
     TARGET_SAMPLE_RATE,
     _resample_to_16k_int16,
     group_tokens_by_speaker,

@@ -6,6 +6,8 @@
 # runtime / personal data
 logs/
 backups/
+*.bak
+*.bak-*
 data/
 models/
 *.log

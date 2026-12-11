@@ -7,8 +7,8 @@ import time
 from collections import deque
 from types import SimpleNamespace
 
-from ambient_talk.clients.claude import BackgroundTask
-from ambient_talk.clients.permissions import PermissionRequest
+from ambient_talk.agents.permissions import PermissionRequest
+from ambient_talk.agents.protocol import BackgroundTask
 from ambient_talk.config import Settings
 from ambient_talk.runtime.orchestrator import AmbientOrchestrator
 from ambient_talk.runtime.report_arbiter import (

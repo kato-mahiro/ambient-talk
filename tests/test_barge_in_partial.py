@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 
-from ambient_talk.audio.echo_guard import EchoGuard
+from ambient_talk.tts.echo_guard import EchoGuard
 from ambient_talk.config import Settings
 from ambient_talk.runtime.orchestrator import AmbientOrchestrator
 

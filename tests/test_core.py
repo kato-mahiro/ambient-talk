@@ -1,6 +1,6 @@
 """Core unit tests for hiragana + homograph reading conversion and <speak> parser."""
 
-from ambient_talk.clients.claude import extract_speak_segments
+from ambient_talk.agents.protocol import extract_speak_segments
 from ambient_talk.reading import annotate_reading, to_hiragana_reading
 
 

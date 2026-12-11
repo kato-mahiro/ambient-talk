@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ambient_talk.clients.acp import (
+from ambient_talk.agents.acp_transport import (
     is_readonly_tool_call,
     opencode_ask_config,
     opencode_no_tools_config,

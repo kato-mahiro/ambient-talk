@@ -8,13 +8,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from ambient_talk.clients.claude import ClaudeMainSession, resolve_persistent_session
-from ambient_talk.clients.permissions import (
+from ambient_talk.agents.claude_session import ClaudeMainSession, resolve_persistent_session
+from ambient_talk.agents.permissions import (
     PermissionRequest,
     classify_tool_permission,
     parse_voice_approval,
 )
-from ambient_talk.clients.workspace import ensure_claude_workspace
+from ambient_talk.agents.workspace import ensure_claude_workspace
 from ambient_talk.config import Settings
 from ambient_talk.runtime.orchestrator import AmbientOrchestrator
 

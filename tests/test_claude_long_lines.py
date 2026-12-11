@@ -3,7 +3,7 @@
 import asyncio
 import sys
 
-from ambient_talk.clients import claude
+from ambient_talk.agents import claude_session, claude_tasks
 
 _FAKE_CLI = """
 import json, sys
@@ -22,14 +22,15 @@ def _patch_spawn(monkeypatch):
     async def fake(*_cmd, **kwargs):
         return await real(sys.executable, "-c", _FAKE_CLI, **kwargs)
 
-    monkeypatch.setattr(claude.asyncio, "create_subprocess_exec", fake)
+    monkeypatch.setattr(claude_session.asyncio, "create_subprocess_exec", fake)
+    monkeypatch.setattr(claude_tasks.asyncio, "create_subprocess_exec", fake)
 
 
 def test_main_session_reads_long_line(monkeypatch):
     _patch_spawn(monkeypatch)
 
     async def run():
-        session = claude.ClaudeMainSession()
+        session = claude_session.ClaudeMainSession()
         try:
             return await asyncio.wait_for(session.send("hi"), timeout=20)
         finally:
@@ -42,7 +43,7 @@ def test_background_task_reads_long_line(monkeypatch):
     _patch_spawn(monkeypatch)
 
     async def run():
-        manager = claude.OpusTaskManager()
+        manager = claude_tasks.OpusTaskManager()
         task = manager.dispatch("hi")
         await asyncio.wait_for(asyncio.gather(*manager._runners), timeout=20)
         return task

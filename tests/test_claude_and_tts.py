@@ -2,8 +2,7 @@
 
 import pytest
 
-from ambient_talk.audio.tts_player import split_sentences
-from ambient_talk.clients.claude import (
+from ambient_talk.agents.protocol import (
     _SILENT_RE,
     _STOP_TTS_RE,
     _WAIT_RE,
@@ -18,6 +17,7 @@ from ambient_talk.clients.claude import (
     sanitize_for_speech,
 )
 from ambient_talk.config import Settings
+from ambient_talk.tts.player import split_sentences
 from ambient_talk.tui.app import AmbientDebugApp
 
 
@@ -134,7 +134,7 @@ async def test_wait_more_timer_auto_commits_after_silence(tmp_path):
     import asyncio
     import time
 
-    from ambient_talk.clients.jev import JevScores
+    from ambient_talk.agents.jev import JevScores
     from ambient_talk.runtime.orchestrator import AmbientOrchestrator
 
     settings = Settings(ai_gateway_api_key="", soniox_api_key="", claude_workspace_dir=str(tmp_path))
@@ -156,7 +156,8 @@ async def test_wait_more_timer_auto_commits_after_silence(tmp_path):
 
 @pytest.mark.asyncio
 async def test_abort_suppresses_already_completed_unreported_task():
-    from ambient_talk.clients.claude import BackgroundTask, OpusTaskManager
+    from ambient_talk.agents.claude_tasks import OpusTaskManager
+    from ambient_talk.agents.protocol import BackgroundTask
 
     mgr = OpusTaskManager(model="opus")
     task = BackgroundTask(task_id="t03", goal="マーチを調べる", status="completed", reported=False)
@@ -356,7 +357,7 @@ def test_partial_barge_in_on_owner_mouth(tmp_path):
 
 
 def test_main_session_autocompact_env(monkeypatch):
-    from ambient_talk.clients.claude import ClaudeMainSession
+    from ambient_talk.agents.claude_session import ClaudeMainSession
 
     monkeypatch.delenv("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", raising=False)
     assert "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE" not in ClaudeMainSession(autocompact_pct=0)._build_env()

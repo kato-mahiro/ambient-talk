@@ -1,7 +1,7 @@
 import wave
 
-from ambient_talk.audio import sound_cues
-from ambient_talk.audio.sound_cues import CUES, SoundCuePlayer, synth_cue, write_cue_wav
+from ambient_talk.tts import sound_cues
+from ambient_talk.tts.sound_cues import CUES, SoundCuePlayer, synth_cue, write_cue_wav
 
 
 def test_synth_all_cues_quiet_and_short():

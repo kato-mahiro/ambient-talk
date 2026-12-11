@@ -1,0 +1,425 @@
+"""STT streaming (Soniox/ElevenLabs/Local shadow), wake monitor, endpoint hold, and sleep timer."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from pathlib import Path
+
+from ..stt.elevenlabs import stream_mic_to_elevenlabs
+from ..stt.local_shadow import LocalSttShadow
+from ..stt.soniox import SpeakerSegment, stream_mic_to_soniox
+from ..stt.wake_monitor import WakeMonitor
+
+
+class SpeechIoMixin:
+    """Manages audio input streams, endpoint holding, wait-more timers, and sleep wakeups."""
+
+    def _cancel_endpoint_hold(self) -> None:
+        """Drop a pending endpoint turn (e.g. on stop / SLEEP)."""
+        if self._endpoint_hold_task is not None and not self._endpoint_hold_task.done():
+            self._endpoint_hold_task.cancel()
+        self._endpoint_hold_task = None
+        self._endpoint_hold_segs.clear()
+        self._endpoint_hold_started_ts = 0.0
+
+    def _hold_endpoint_segments(self, kept: list[tuple[str, str]]) -> None:
+        """Hold endpoint text until the owner has really stopped talking.
+
+        Soniox emits <end> at short pauses, so a long utterance split into sentences used to
+        start a reply (and TTS) while the owner was still speaking. Keep the segments and only
+        enqueue them after `stt_endpoint_hold_sec` without a new partial (capped by *_max_sec).
+        """
+        if not kept:
+            return
+        self._endpoint_hold_segs.extend(kept)
+        if self._endpoint_hold_started_ts <= 0.0:
+            self._endpoint_hold_started_ts = time.monotonic()
+        hold = float(getattr(self.settings, "stt_endpoint_hold_sec", 0.9))
+        if hold <= 0:
+            segs = self._endpoint_hold_segs
+            self._endpoint_hold_segs = []
+            self._endpoint_hold_started_ts = 0.0
+            self._enqueue_endpoint_segments(segs)
+            return
+        if self._endpoint_hold_task is not None and not self._endpoint_hold_task.done():
+            return  # the running timer will flush the extended buffer
+        self._endpoint_hold_task = asyncio.create_task(self._flush_endpoint_after_quiet())
+
+    def _owner_visibly_speaking(self) -> bool:
+        """Best-effort camera check: owner's mouth is moving right now (auxiliary signal)."""
+        cam = getattr(self, "camera", None)
+        if cam is None:
+            return False
+        try:
+            faces = cam.get_recent_faces_snapshot(window_sec=0.8, live_speaking=True)
+        except Exception:
+            return False
+        return self._has_owner_face(faces, mouth_moving=True)
+
+    async def _flush_endpoint_after_quiet(self) -> None:
+        hold = max(0.05, float(getattr(self.settings, "stt_endpoint_hold_sec", 0.9)))
+        max_hold = max(hold, float(getattr(self.settings, "stt_endpoint_hold_max_sec", 6.0)))
+        deadline = self._endpoint_hold_started_ts + max_hold
+        try:
+            while not self._stopped:
+                quiet = time.monotonic() - self._last_partial_ts
+                if (quiet >= hold and not self._owner_visibly_speaking()) or time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(min(0.1, max(0.02, hold - quiet if quiet < hold else 0.1)))
+        except asyncio.CancelledError:
+            return
+        segs = self._endpoint_hold_segs
+        quiet_for = time.monotonic() - self._last_partial_ts
+        self._endpoint_hold_segs = []
+        self._endpoint_hold_started_ts = 0.0
+        self._endpoint_hold_task = None
+        if segs:
+            self._log(f"[STT HOLD] 発話の続きを待ってから確定 (無音 {quiet_for:.2f}s)")
+            self._enqueue_endpoint_segments(segs)
+
+    def _enqueue_endpoint_segments(self, kept: list[tuple[str, str]]) -> None:
+        if not kept:
+            return
+        now_enq = time.monotonic()
+        merge = bool(getattr(self.settings, "stt_merge_endpoint_segments", True))
+        enqueued = 0
+        if merge:
+            merged_spk = kept[0][0]
+            merged_text = " ".join(txt for _, txt in kept if txt).strip()
+            if merged_text:
+                self._utterance_queue.put_nowait((merged_spk, merged_text, False, None, None))
+                self._stt_enqueue_times.append(now_enq)
+                enqueued = 1
+        else:
+            for spk, txt in kept:
+                self._utterance_queue.put_nowait((spk, txt, False, None, None))
+                self._stt_enqueue_times.append(now_enq)
+                enqueued += 1
+        self._log(
+            f"[STT METRIC] merge={'on' if merge else 'off'} "
+            f"raw_segs={len(kept)} enqueued={enqueued} q_depth={self._utterance_queue.qsize()}"
+        )
+
+    async def _wait_for_owner_quiet(self) -> None:
+        """Hold the first spoken segment while the owner is still talking (partials arriving)."""
+        quiet_sec = float(getattr(self.settings, "stt_speak_quiet_sec", 0.6))
+        max_wait = float(getattr(self.settings, "stt_speak_max_wait_sec", 5.0))
+        if quiet_sec <= 0 or max_wait <= 0:
+            return
+        deadline = time.monotonic() + max_wait
+        while not self._stopped:
+            quiet = time.monotonic() - self._last_partial_ts
+            if (quiet >= quiet_sec and not self._owner_visibly_speaking()) or time.monotonic() >= deadline:
+                return
+            await asyncio.sleep(min(0.1, max(0.02, quiet_sec - quiet if quiet < quiet_sec else 0.1)))
+
+    def _cancel_wait_more_timer(self) -> None:
+        if self._wait_more_timer is not None:
+            self._wait_more_timer.cancel()
+            self._wait_more_timer = None
+        self._wait_more_speaker = None
+
+    def _schedule_wait_more_flush(self, spk: str, token_ts: float, *, delay_sec: float = 2.0) -> None:
+        """Auto-commit a WAIT_MORE utterance after `delay_sec` of silence so it never stalls."""
+        self._cancel_wait_more_timer()
+        self._wait_more_speaker = spk
+
+        async def _timer() -> None:
+            try:
+                await asyncio.sleep(delay_sec)
+                # If user is actively speaking partial words right now, wait briefly up to +2.5s
+                deadline = time.monotonic() + 2.5
+                while (time.monotonic() - self._last_partial_ts) < 1.2 and time.monotonic() < deadline:
+                    await asyncio.sleep(0.3)
+                entry = self._pending_by_speaker.get(spk)
+                if entry is None or entry[2] != token_ts:
+                    return
+                text, _, _, target_action, last_scores = self._pending_by_speaker.pop(spk)
+                self._log(f"[WAIT_MORE -> 自動確定] 無音 {delay_sec:.1f}s 経過のため返答を開始します")
+                await self._utterance_queue.put((spk, text, False, target_action, last_scores))
+            except asyncio.CancelledError:
+                return
+
+        self._wait_more_timer = asyncio.create_task(_timer())
+
+    def _init_wake_monitor(self) -> None:
+        """Create the SLEEP-only wake monitor and warm its models in the background."""
+        if not self.settings.wake_monitor_enabled:
+            self._log("[WAKE] ローカル呼びかけ監視は設定で無効です")
+            return
+        if not self.use_mic:
+            return
+        model_dir = self.settings.wake_monitor_model_dir.strip()
+        models_root = Path(self.settings.models_dir)
+        try:
+            def _owner_in_front() -> bool:
+                if self.camera is None:
+                    return True
+                faces = self.camera.get_recent_faces_snapshot(window_sec=3.0)
+                return self._has_owner_face(faces)
+
+            vad_only = bool(getattr(self.settings, "wake_on_owner_speech", True))
+            self.wake_monitor = WakeMonitor(
+                on_wake=self._on_wake_detected,
+                on_log=lambda m: (self._log(m), self._emit_chat("system", "WAKE", m) if m.startswith("[WAKE STT]") else None),
+                model_dir=Path(model_dir) if model_dir else models_root / "sense-voice",
+                vad_model_path=models_root / "silero_vad.onnx",
+                aliases=self.settings.wake_monitor_aliases,
+                cooldown_seconds=self.settings.wake_monitor_cooldown_seconds,
+                device=self.mic_device,
+                vad_only=vad_only,
+                should_wake=_owner_in_front if vad_only else None,
+            )
+        except Exception as exc:
+            self.wake_monitor = None
+            self._log(f"[WARN] 呼びかけ監視の初期化失敗（無効化して継続）: {exc}")
+            return
+        self._wake_warm_task = asyncio.create_task(self._warm_wake_monitor())
+        self._log("[WAKE] ローカル呼びかけ監視を準備中（SLEEP 中のみ稼働）")
+
+    async def _warm_wake_monitor(self) -> bool:
+        monitor = self.wake_monitor
+        if monitor is None:
+            return False
+        try:
+            ok = await asyncio.to_thread(monitor.prepare)
+        except Exception as exc:
+            self._log(f"[WARN] 呼びかけ監視モデルの準備失敗（無効化）: {exc}")
+            return False
+        if ok:
+            self._log("[WAKE] 呼びかけ監視モデル準備完了")
+        return ok
+
+    def _start_wake_monitor(self) -> None:
+        monitor = self.wake_monitor
+        if monitor is None:
+            return
+        try:
+            if monitor.start():
+                self._log("[WAKE] SLEEP 中のローカル呼びかけ監視を開始")
+            else:
+                self._log("[WAKE] 呼びかけ監視は利用できません（モデル未準備/失敗）")
+        except Exception as exc:
+            self._log(f"[WARN] 呼びかけ監視の起動失敗: {exc}")
+
+    def _stop_wake_monitor(self) -> None:
+        monitor = self.wake_monitor
+        if monitor is None:
+            return
+        try:
+            monitor.stop()
+        except Exception as exc:
+            self._log(f"[WARN] 呼びかけ監視の停止失敗: {exc}")
+
+    def _on_wake_detected(self) -> None:
+        """Called from the WakeMonitor worker thread; hop back onto the asyncio loop."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        loop.call_soon_threadsafe(lambda: asyncio.create_task(self._wake_to_active()))
+
+    async def _wake_to_active(self) -> None:
+        if self.mode != "SLEEP":
+            return
+        self._log("[WAKE] 呼びかけを検出 → ACTIVE に復帰します")
+        await self.set_mode("ACTIVE")
+        # 呼びかけ監視（ローカル wake_monitor）由来の復帰だけ、短い一言を自動発話する。
+        # 無音タイマーや TUI からの復帰は set_mode を直接呼ぶのでここを通らない。
+        await self._speak_wake_resume_message()
+
+    async def _speak_wake_resume_message(self) -> None:
+        """Speak a short 'back to normal mode' line right after a wake-word resume."""
+        if not getattr(self.settings, "wake_resume_message_enabled", True):
+            return
+        text = str(getattr(self.settings, "wake_resume_message", "") or "").strip()
+        if not text:
+            return
+        try:
+            # 既存の自動発話経路（_say: EchoGuard/ログ/TUI/TTS enqueue）を再利用する。
+            await self._say(text)
+        except Exception as exc:
+            self._log(f"[WARN] 復帰メッセージの発話に失敗: {exc}")
+
+    def _start_soniox(self) -> None:
+        if not self.use_mic:
+            return
+        if not self.settings.stt_soniox_enabled:
+            self._log("[STT] リアルタイム STT は設定で無効です (STT_SONIOX_ENABLED=false)")
+            return
+        provider = (getattr(self.settings, "stt_provider", "soniox") or "soniox").strip().lower()
+        if provider == "elevenlabs":
+            if not getattr(self.settings, "elevenlabs_api_key", ""):
+                self._log("[WARN] ELEVENLABS_API_KEY 未設定のためマイク認識は無効です")
+                return
+        elif not self.settings.soniox_api_key:
+            self._log("[WARN] SONIOX_API_KEY 未設定のためマイク認識は無効です")
+            return
+        if self._soniox_task is not None and not self._soniox_task.done():
+            return
+        self._soniox_task = asyncio.create_task(self._soniox_loop())
+
+    def _stop_soniox(self) -> None:
+        self.soniox_connected = False
+        if self._soniox_task is not None:
+            self._soniox_task.cancel()
+            self._soniox_task = None
+
+    def _start_local_stt(self) -> None:
+        """Start the shadow SenseVoice STT fed by Soniox's mic chunks (log output only)."""
+        if not self.settings.stt_local_enabled:
+            self._log("[LOCAL STT] ローカルSTTは設定で無効です (STT_LOCAL_ENABLED=false)")
+            return
+        if not self.use_mic:
+            return
+        # 影STTの PCM は Soniox の on_audio_pcm から流用している。Soniox を切ると
+        # stream_mic_to_soniox がマイクを開かないため、現状はローカルSTT単独では動かない。
+        # Soniox 無効・ローカル単独での主系統運用は stt_local_as_primary 実装時に対応する。
+        if not self.settings.stt_soniox_enabled:
+            self._log("[LOCAL STT] Soniox 無効のため影認識は起動しません（PCM 供給元なし）")
+            return
+        if self.local_stt is None:
+            model_dir = self.settings.local_stt_model_dir.strip()
+            models_root = Path(self.settings.models_dir)
+            try:
+                self.local_stt = LocalSttShadow(
+                    log_fn=self._log,
+                    model_dir=Path(model_dir) if model_dir else models_root / "sense-voice",
+                    vad_model_path=models_root / "silero_vad.onnx",
+                    max_queue=self.settings.local_stt_max_queue,
+                )
+            except Exception as exc:
+                self.local_stt = None
+                self._log(f"[WARN] ローカルSTTの初期化失敗（無効化して継続）: {exc}")
+                return
+        try:
+            if self.local_stt.start():
+                # stt_local_as_primary は将来用。現状は常に影（ログのみ）で応答判定には使わない。
+                role = "主系統" if self.settings.stt_local_as_primary else "影（ログのみ）"
+                self._log(f"[LOCAL STT] SenseVoice を{role}で起動")
+            else:
+                self._log("[LOCAL STT] ローカルSTTは利用できません（モデル未準備/失敗）")
+        except Exception as exc:
+            self._log(f"[WARN] ローカルSTTの起動失敗: {exc}")
+
+    def _stop_local_stt(self) -> None:
+        local = self.local_stt
+        if local is None:
+            return
+        try:
+            local.stop()
+        except Exception as exc:
+            self._log(f"[WARN] ローカルSTTの停止失敗: {exc}")
+
+    async def _soniox_loop(self) -> None:
+        while not self._stopped and self.mode == "ACTIVE":
+            try:
+                provider = (getattr(self.settings, "stt_provider", "soniox") or "soniox").strip().lower()
+                if provider == "elevenlabs":
+                    self._log(f"[STT] ElevenLabs Scribe v2 接続中 (model={self.settings.elevenlabs_stt_model})...")
+                else:
+                    self._log(f"[STT] Soniox 接続中 (model={self.settings.soniox_model})...")
+                self.echo_guard.reset_session()
+                self.soniox_connected = True
+
+                def _fmt(segs: list[SpeakerSegment]) -> str:
+                    return " ".join(f"[S{s.speaker or '?'}] {s.text}" for s in segs)
+
+                def _on_partial(final_segs: list[SpeakerSegment], prov_segs: list[SpeakerSegment]) -> None:
+                    line = " ".join(p for p in (_fmt(final_segs), _fmt(prov_segs)) if p)
+                    self._set_live_stt(line)
+                    if line:
+                        plain = " ".join(s.text for s in (*final_segs, *prov_segs)).strip()
+                        if self.tts.is_speaking:
+                            if plain:
+                                sim = self.echo_guard.text_echo_similarity(plain)
+                                faces_now = (
+                                    self.camera.get_recent_faces_snapshot(window_sec=1.0, live_speaking=True)
+                                    if self.camera
+                                    else []
+                                )
+                                mouth_ok = (not faces_now) or any(f.get("mouth_moving") for f in faces_now)
+                                if sim < self.echo_guard.similarity_threshold and mouth_ok:
+                                    self._last_partial_ts = time.monotonic()
+                                    # Direct mode never runs the Jev barge-in score, so stop here on
+                                    # the partial instead of waiting for endpoint + Claude round-trip.
+                                    if self._should_barge_in_on_partial(plain, faces_now):
+                                        self._trigger_partial_barge_in(plain)
+                                        return
+                                    # Ambient audio alone must never lower the volume: duck only
+                                    # when enabled AND the owner is visibly speaking on camera.
+                                    if self._should_duck_for_live_speech(faces_now):
+                                        self.tts.duck(self.settings.tts_duck_gain)
+                        else:
+                            self._last_partial_ts = time.monotonic()
+
+                def _on_endpoint(final_segs: list[SpeakerSegment]) -> None:
+                    self._set_live_stt("")
+                    kept: list[tuple[str, str]] = []
+                    for seg in final_segs:
+                        spk = f"S{seg.speaker}" if seg.speaker else "S?"
+                        if self.claude_main.busy and self._is_busy_nudge(seg.text):
+                            self._log(f"[BUSY NUDGE DROP] 生成中のため催促をスキップ: [{spk}] {seg.text}")
+                            self._emit_chat("system", "判定", f"⏳ 生成中催促スルー: [{spk}] {seg.text}")
+                            continue
+                        kept.append((spk, seg.text))
+                    # Fast-path: _processor_loop may be blocked inside _confirm_subagent awaiting
+                    # the user's yes/no, so resolve it here before queuing.
+                    if kept:
+                        spk0 = kept[0][0]
+                        combined = " ".join(txt for _, txt in kept if txt).strip()
+                        faces = self.camera.get_recent_faces_snapshot(window_sec=2.5) if self.camera else []
+                        decision = self._decide_subagent_confirm(spk0, combined, faces, is_manual=False)
+                        if decision is not None:
+                            self.tts.stop()
+                            asyncio.create_task(self._resolve_subagent_confirm(decision, source=f"voice:{spk0}"))
+                            return
+                    # Do not answer on a short pause: wait until partials stop arriving.
+                    self._hold_endpoint_segments(kept)
+
+                def _on_audio_pcm(pcm: bytes, ts: float) -> None:
+                    # Keep the camera (LR-ASD) feed and add the shadow local STT on top.
+                    if self.camera is not None:
+                        self.camera.feed_audio_pcm(pcm, ts)
+                    local = self.local_stt
+                    if local is not None:
+                        local.feed_pcm(pcm)
+
+                provider = (getattr(self.settings, "stt_provider", "soniox") or "soniox").strip().lower()
+                if provider == "elevenlabs":
+                    await stream_mic_to_elevenlabs(
+                        self.settings.elevenlabs_api_key,
+                        ws_url=self.settings.elevenlabs_stt_ws_url,
+                        model=self.settings.elevenlabs_stt_model,
+                        device=self.mic_device,
+                        on_partial=_on_partial,
+                        on_endpoint=_on_endpoint,
+                        on_audio_pcm=_on_audio_pcm,
+                    )
+                else:
+                    await stream_mic_to_soniox(
+                        self.settings.soniox_api_key,
+                        ws_url=self.settings.soniox_ws_url,
+                        model=self.settings.soniox_model,
+                        device=self.mic_device,
+                        enable_diarization=True,
+                        on_partial=_on_partial,
+                        on_endpoint=_on_endpoint,
+                        on_audio_pcm=_on_audio_pcm,
+                    )
+            except asyncio.CancelledError:
+                self.soniox_connected = False
+                return
+            except Exception as exc:
+                self.soniox_connected = False
+                self._log(f"[STT WARN] Soniox 切断 ({exc}) — 3秒後に再接続します")
+                await asyncio.sleep(3.0)
+
+    async def _sleep_timer_loop(self) -> None:
+        while not self._stopped:
+            await asyncio.sleep(5.0)
+            if self.mode == "ACTIVE":
+                idle = time.monotonic() - self._last_activity_ts
+                if idle >= self.settings.active_timeout_seconds:
+                    self._log(f"[SYS] 無音 {self.settings.active_timeout_seconds} 秒経過のため自動スリープします")
+                    await self.set_mode("SLEEP")

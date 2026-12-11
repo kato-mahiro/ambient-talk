@@ -1,6 +1,6 @@
 import numpy as np
 
-from ambient_talk.audio.tts_player import normalize_pcm
+from ambient_talk.tts.player import normalize_pcm
 from ambient_talk.config import Settings
 
 

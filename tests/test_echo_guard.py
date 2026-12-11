@@ -1,6 +1,6 @@
 """Unit tests for application-level EchoGuard."""
 
-from ambient_talk.audio.echo_guard import EchoGuard
+from ambient_talk.tts.echo_guard import EchoGuard
 
 
 def test_echo_guard_drops_exact_and_partial_tts_echo():
