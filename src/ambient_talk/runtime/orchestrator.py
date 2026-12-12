@@ -50,6 +50,7 @@ from ..tts.supertonic import SupertonicTtsClient
 from ..tts.voicevox import VoicevoxClient
 from .approval import ApprovalMixin
 from .barge_in import BargeInMixin
+from .diagnostics import TurnTraceLogger
 from .report_arbiter import ReportQueue
 from .speech_io import SpeechIoMixin
 from .subagents import SubagentMixin
@@ -398,8 +399,19 @@ class AmbientOrchestrator(
         self._processor_task: asyncio.Task[None] | None = None
         self._timer_task: asyncio.Task[None] | None = None
         self._stopped = False
+        self._recent_partials: deque[str] = deque(maxlen=8)
         self._log_file = project_root / "logs" / "ambient-talk.log"
         self._log_file.parent.mkdir(parents=True, exist_ok=True)
+        trace_path = resolve_app_path(
+            getattr(settings, "turn_trace_path", "logs/turns.jsonl"),
+            project_root=project_root,
+        )
+        self.turn_tracer = TurnTraceLogger(
+            trace_path,
+            enabled=bool(getattr(settings, "turn_trace_enabled", True)),
+            max_bytes=int(getattr(settings, "turn_trace_max_bytes", 5 * 1024 * 1024)),
+            backup_count=int(getattr(settings, "turn_trace_backups", 5)),
+        )
 
     def _new_session_id(self) -> str:
         return f"sess_{time.strftime('%H%M%S')}_{uuid.uuid4().hex[:4]}"
@@ -413,6 +425,28 @@ class AmbientOrchestrator(
         if self._on_log:
             self._on_log(msg)
 
+    def _effective_config_snapshot(self) -> dict[str, Any]:
+        s = self.settings
+        return {
+            "use_jev": self.use_jev,
+            "stt_provider": getattr(s, "stt_provider", "soniox"),
+            "stt_endpoint_hold_sec": getattr(s, "stt_endpoint_hold_sec", 0.9),
+            "stt_speak_quiet_sec": getattr(s, "stt_speak_quiet_sec", 0.6),
+            "barge_in_on_owner_mouth": getattr(s, "barge_in_on_owner_mouth", True),
+            "barge_in_min_chars": getattr(s, "barge_in_min_chars", 4),
+            "barge_in_long_chars": getattr(s, "barge_in_long_chars", 40),
+            "barge_in_grace_sec": getattr(s, "barge_in_grace_sec", 1.5),
+            "barge_in_echo_fuzzy_threshold": getattr(s, "barge_in_echo_fuzzy_threshold", 0.72),
+            "skip_backchannel_tts": getattr(s, "skip_backchannel_tts", True),
+            "asd_threshold": self.asd_threshold,
+            "address_threshold": self.address_threshold,
+        }
+
+    def _pop_recent_partials(self) -> list[str]:
+        items = list(self._recent_partials)
+        self._recent_partials.clear()
+        return items
+
     def _on_tts_synth_done(self, sentence: str, synth_ms: float, dur_sec: float) -> None:
         try:
             with self._log_file.open("a", encoding="utf-8") as fh:
@@ -421,6 +455,15 @@ class AmbientOrchestrator(
                 )
         except OSError:
             pass
+        tracer = getattr(self, "turn_tracer", None)
+        if tracer is not None:
+            tracer.record_tts_synth(
+                session_id=self.session_id,
+                backend=self._effective_tts_backend,
+                sentence=sentence,
+                synth_ms=synth_ms,
+                audio_sec=dur_sec,
+            )
 
     def _emit_chat(self, role: str, speaker: str, text: str) -> None:
         if self._on_chat and text.strip():

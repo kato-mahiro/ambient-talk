@@ -40,6 +40,10 @@ uv run ruff check .
 
 # 環境・設定チェック（Claude API 疎通を省略）
 uv run ambient-talk check --skip-claude
+
+# 直近ターンの構造化診断ダンプ（遅延・エコー・バージイン原因調査）
+uv run ambient-talk diag-turns --last 10
+uv run ambient-talk diag-turns --errors --last 15
 ```
 
 ## 自己改変・コントリビュートのルール

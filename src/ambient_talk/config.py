@@ -228,6 +228,11 @@ class Settings(BaseSettings):
     # Local perception & identity registries
     data_dir: str = "data"
     models_dir: str = "models"
+    # Structured per-turn diagnostic trace (JSONL with size rotation)
+    turn_trace_enabled: bool = True
+    turn_trace_path: str = "logs/turns.jsonl"
+    turn_trace_max_bytes: int = 5 * 1024 * 1024
+    turn_trace_backups: int = 5
     face_match_threshold: float = 0.32
     asd_threshold: float = 0.0
     asd_hold_sec: float = 1.0

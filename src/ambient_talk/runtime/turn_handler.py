@@ -17,6 +17,19 @@ from .barge_in import BargeInMixin
 class TurnHandlerMixin:
     """Processes finalized utterances, invokes the main agent, and streams speech to TTS."""
 
+    def _emit_turn_trace(self, **kwargs: Any) -> None:
+        tracer = getattr(self, "turn_tracer", None)
+        if tracer is None:
+            return
+        cfg_fn = getattr(self, "_effective_config_snapshot", None)
+        tracer.record_turn(
+            session_id=getattr(self, "session_id", ""),
+            work_dir=str(getattr(self, "work_dir", "")),
+            main_agent=getattr(self, "main_agent_label", getattr(self, "main_model_label", "")),
+            effective_config=cfg_fn() if callable(cfg_fn) else {},
+            **kwargs,
+        )
+
     async def _run_utterance_task(
         self,
         item: tuple[str, str, bool, ActionKind | None, JevScores | None],
@@ -25,8 +38,9 @@ class TurnHandlerMixin:
         parallel: bool,
     ) -> None:
         self._turn_active = True
+        wait_ms = max(0.0, (started_at - enq_ts) * 1000.0) if enq_ts is not None else None
         try:
-            await self._process_utterance(*item)
+            await self._process_utterance(*item, queue_wait_ms=wait_ms, started_at=started_at)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -35,8 +49,7 @@ class TurnHandlerMixin:
             if not self._inflight_utterance_tasks:
                 self._turn_active = False
             proc_ms = (time.monotonic() - started_at) * 1000.0
-            if enq_ts is not None:
-                wait_ms = max(0.0, (started_at - enq_ts) * 1000.0)
+            if wait_ms is not None:
                 self._log(
                     f"[PROC METRIC] parallel={'on' if parallel else 'off'} "
                     f"queue_wait_ms={wait_ms:.0f} proc_ms={proc_ms:.0f} total_ms={wait_ms + proc_ms:.0f}"
@@ -69,14 +82,23 @@ class TurnHandlerMixin:
         is_manual: bool,
         forced_action: ActionKind | None,
         forced_scores: JevScores | None,
+        *,
+        queue_wait_ms: float | None = None,
+        started_at: float | None = None,
     ) -> None:
         """Handle one queued utterance (echo guard, approvals, Jev/Direct decision, reply)."""
         if self.mode != "ACTIVE" and not is_manual:
             return
 
         now_ts = time.monotonic()
+        turn_started = started_at if started_at is not None else now_ts
+        pop_partials = getattr(self, "_pop_recent_partials", None)
+        partials = pop_partials() if callable(pop_partials) else []
         faces = self.camera.get_recent_faces_snapshot(window_sec=2.5) if self.camera else []
         ai_speaking = self.tts.is_speaking
+        echo_checked = False
+        echo_reason = ""
+        echo_similarity: float | None = None
 
         # Layer 1 echo guard BEFORE touching WAIT_MORE pending buffers or timer!
         if not is_manual and forced_action is None:
@@ -89,8 +111,30 @@ class TurnHandlerMixin:
                 last_tts_ended_at=self.tts.last_ended_at,
                 faces=faces,
             )
+            echo_checked = True
+            echo_reason = echo.reason
+            echo_similarity = getattr(echo, "similarity", None)
             if echo.is_echo:
                 self._log(f"[ECHO DROP] ({echo.reason}) [{spk}] {raw_seg.strip()}")
+                self._emit_turn_trace(
+                    speaker=spk,
+                    raw_text=raw_seg.strip(),
+                    kana_text=raw_kana,
+                    is_manual=is_manual,
+                    ai_speaking=ai_speaking,
+                    sec_since_ai=self._sec_since_last_ai(now_ts),
+                    faces=faces,
+                    route="echo_guard",
+                    outcome="ECHO_DROP",
+                    reason=echo.reason,
+                    partials=partials,
+                    echo_checked=True,
+                    echo_is_echo=True,
+                    echo_reason=echo.reason,
+                    echo_similarity=echo_similarity,
+                    queue_wait_ms=queue_wait_ms,
+                    total_ms=(time.monotonic() - turn_started) * 1000.0,
+                )
                 self.tts.unduck()
                 return
             self.cues.play("heard")
@@ -145,6 +189,12 @@ class TurnHandlerMixin:
                 faces=faces,
                 ai_speaking=ai_speaking,
                 now_ts=now_ts,
+                partials=partials,
+                echo_checked=echo_checked,
+                echo_reason=echo_reason,
+                echo_similarity=echo_similarity,
+                queue_wait_ms=queue_wait_ms,
+                started_at=turn_started,
             )
             return
 
@@ -326,8 +376,15 @@ class TurnHandlerMixin:
         faces: list[dict[str, Any]],
         ai_speaking: bool,
         now_ts: float,
+        partials: list[str] | None = None,
+        echo_checked: bool = False,
+        echo_reason: str = "",
+        echo_similarity: float | None = None,
+        queue_wait_ms: float | None = None,
+        started_at: float | None = None,
     ) -> None:
         """Direct Claude (Sonnet) decision mode: skip Jev and let Claude decide speak/silent/wait."""
+        turn_started = started_at if started_at is not None else now_ts
         batch: list[tuple[str, str]] = [(spk, raw_seg.strip())]
 
         # Coalesce any extra utterances already queued while Claude was busy (skip echoes)
@@ -427,6 +484,26 @@ class TurnHandlerMixin:
                 {"role": "user", "speaker_label": primary_spk, "text": combined_raw, "ts": now_ts}
             )
             self._emit_chat("system", "判定", f"📺 カメラ無発話スルー: {combined_raw}")
+            self._emit_turn_trace(
+                speaker=primary_spk,
+                raw_text=combined_raw,
+                kana_text=combined_kana,
+                is_manual=is_manual,
+                ai_speaking=ai_speaking,
+                sec_since_ai=sec_since_ai,
+                faces=faces,
+                route="direct_local",
+                outcome="LOCAL_NO_MOUTH",
+                reason="no_callout_and_not_recently_engaged_with_faces",
+                partials=partials,
+                echo_checked=echo_checked,
+                echo_reason=echo_reason,
+                echo_similarity=echo_similarity,
+                has_callout=has_callout,
+                engaged_recently=engaged_recently,
+                queue_wait_ms=queue_wait_ms,
+                total_ms=(time.monotonic() - turn_started) * 1000.0,
+            )
             if self.mysql.connected:
                 try:
                     dummy = JevScores(0.0, 1.0, None, 0.2, 0.0, {}, 0.2, 0.8, "noise_or_tv")
@@ -476,6 +553,27 @@ class TurnHandlerMixin:
             )
             self._log(f"[{ts}] 🤫 相槌スキップ (Local <1ms) | [{primary_spk}] {combined_raw}")
             self._emit_chat("system", "判定", f"🤫 相槌スルー: {combined_raw}")
+            self._emit_turn_trace(
+                speaker=primary_spk,
+                raw_text=combined_raw,
+                kana_text=combined_kana,
+                is_manual=is_manual,
+                ai_speaking=ai_speaking,
+                sec_since_ai=sec_since_ai,
+                faces=faces,
+                route="direct_local",
+                outcome="LOCAL_BACKCHANNEL",
+                reason="backchannel_only",
+                partials=partials,
+                echo_checked=echo_checked,
+                echo_reason=echo_reason,
+                echo_similarity=echo_similarity,
+                has_callout=has_callout,
+                engaged_recently=engaged_recently,
+                backchannel_input=True,
+                queue_wait_ms=queue_wait_ms,
+                total_ms=(time.monotonic() - turn_started) * 1000.0,
+            )
             return
 
         # Attach any locally-skipped ambient lines overheard since last Claude turn
@@ -579,12 +677,36 @@ class TurnHandlerMixin:
         try:
             res = await self.claude_main.send(prompt, silent_mode=False, on_speak=_on_speak)
         except Exception as exc:
+            claude_ms = (time.perf_counter() - t0) * 1000
             if filler_task is not None:
                 filler_task.cancel()
             if filler_played.get("value"):
                 self.tts.stop()
             self._log(f"[AGENT ERR] {exc}")
             self._emit_chat("system", "ERR", f"エージェントエラー: {str(exc)[:200]}")
+            self._emit_turn_trace(
+                speaker=primary_spk,
+                raw_text=combined_raw,
+                kana_text=combined_kana,
+                is_manual=is_manual,
+                ai_speaking=ai_speaking,
+                sec_since_ai=sec_since_ai,
+                faces=faces,
+                route="direct",
+                outcome="AGENT_ERR",
+                reason=type(exc).__name__,
+                partials=partials,
+                echo_checked=echo_checked,
+                echo_reason=echo_reason,
+                echo_similarity=echo_similarity,
+                has_callout=has_callout,
+                engaged_recently=engaged_recently,
+                backchannel_input=backchannel_input,
+                agent_latency_ms=claude_ms,
+                error=str(exc),
+                queue_wait_ms=queue_wait_ms,
+                total_ms=(time.monotonic() - turn_started) * 1000.0,
+            )
             self.tts.unduck()
             self._restore_interruption(interruption_snap)
             return
@@ -594,6 +716,29 @@ class TurnHandlerMixin:
             if filler_task is not None:
                 filler_task.cancel()
             self._log("  [CLAUDE] バージインにより生成をキャンセルしました")
+            self._emit_turn_trace(
+                speaker=primary_spk,
+                raw_text=combined_raw,
+                kana_text=combined_kana,
+                is_manual=is_manual,
+                ai_speaking=ai_speaking,
+                sec_since_ai=sec_since_ai,
+                faces=faces,
+                route="direct",
+                outcome="DIRECT_CANCELLED",
+                reason="barge_in",
+                partials=partials,
+                echo_checked=echo_checked,
+                echo_reason=echo_reason,
+                echo_similarity=echo_similarity,
+                has_callout=has_callout,
+                engaged_recently=engaged_recently,
+                backchannel_input=backchannel_input,
+                agent_latency_ms=claude_ms,
+                cancelled=True,
+                queue_wait_ms=queue_wait_ms,
+                total_ms=(time.monotonic() - turn_started) * 1000.0,
+            )
             self._restore_interruption(interruption_snap)
             return
 
@@ -616,6 +761,29 @@ class TurnHandlerMixin:
             )
             self._schedule_wait_more_flush(primary_spk, now_ts, delay_sec=2.0)
             self._log(f"[{ts}] ⏳ 続き待ち (Direct {claude_ms:.0f}ms) | [{primary_spk}] {combined_raw} (faces={face_names})")
+            self._emit_turn_trace(
+                speaker=primary_spk,
+                raw_text=combined_raw,
+                kana_text=combined_kana,
+                is_manual=is_manual,
+                ai_speaking=ai_speaking,
+                sec_since_ai=sec_since_ai,
+                faces=faces,
+                route="direct",
+                outcome="DIRECT_WAIT",
+                reason="wait_tag",
+                partials=partials,
+                echo_checked=echo_checked,
+                echo_reason=echo_reason,
+                echo_similarity=echo_similarity,
+                has_callout=has_callout,
+                engaged_recently=engaged_recently,
+                backchannel_input=backchannel_input,
+                agent_latency_ms=claude_ms,
+                is_wait=True,
+                queue_wait_ms=queue_wait_ms,
+                total_ms=(time.monotonic() - turn_started) * 1000.0,
+            )
             return
         elif effective_spoken:
             self._last_activity_ts = time.monotonic()
@@ -660,6 +828,36 @@ class TurnHandlerMixin:
                 )
                 self._emit_chat("system", "WARN", f"⚠️ 応答異常（タグなし）: {snippet}")
                 decision_label = "DIRECT_PROTOCOL_WARN"
+
+        self._emit_turn_trace(
+            speaker=primary_spk,
+            raw_text=combined_raw,
+            kana_text=combined_kana,
+            is_manual=is_manual,
+            ai_speaking=ai_speaking,
+            sec_since_ai=sec_since_ai,
+            faces=faces,
+            route="direct",
+            outcome=decision_label,
+            reason="turn_skip_tts" if turn_skip_tts else "",
+            partials=partials,
+            echo_checked=echo_checked,
+            echo_reason=echo_reason,
+            echo_similarity=echo_similarity,
+            has_callout=has_callout,
+            engaged_recently=engaged_recently,
+            backchannel_input=backchannel_input,
+            agent_latency_ms=claude_ms,
+            spoken_segments=effective_spoken,
+            dispatched_count=len(res.dispatched_tasks),
+            aborted_count=len(res.aborted_tasks),
+            is_silent=res.is_silent,
+            is_wait=res.is_wait,
+            stop_tts=res.stop_tts,
+            raw_reply_snippet=res.full_text,
+            queue_wait_ms=queue_wait_ms,
+            total_ms=(time.monotonic() - turn_started) * 1000.0,
+        )
 
         if res.approve_tool and self.active_permission is not None:
             ok_auth, auth_reason = self._is_owner_voice_authorized(faces, is_manual=is_manual)

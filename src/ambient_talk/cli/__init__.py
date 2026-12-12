@@ -14,6 +14,7 @@ if sys.platform == "linux":
 
 import argparse
 import asyncio
+import json
 from pathlib import Path
 
 from ..agents.instructions import (
@@ -28,8 +29,13 @@ from ..agents.presets import (
     list_agent_presets,
     validate_agent_executables,
 )
-from ..agents.workspace import WorkDirError, resolve_work_dir
+from ..agents.workspace import WorkDirError, resolve_app_path, resolve_work_dir
 from ..config import Settings, load_settings
+from ..runtime.diagnostics import (
+    export_replay_fixture,
+    format_trace_summary,
+    read_recent_traces,
+)
 from ..tui.app import AmbientDebugApp
 from ..tui.face import AmbientFaceApp
 from .check import _check_all
@@ -143,6 +149,38 @@ def build_parser() -> argparse.ArgumentParser:
     db_search_p = sub.add_parser("db-search", help="Full-text search utterance logs in MySQL 8")
     db_search_p.add_argument("query", help="Search keyword (kanji or hiragana)")
     db_search_p.add_argument("--limit", type=int, default=15, help="Max rows to return (default: 15)")
+
+    diag_p = sub.add_parser(
+        "diag-turns",
+        help="Inspect structured turn/barge-in/TTS diagnostic traces (logs/turns.jsonl)",
+    )
+    diag_p.add_argument("--last", type=int, default=10, help="Number of latest records to show (default: 10)")
+    diag_p.add_argument(
+        "--type",
+        dest="event_types",
+        action="append",
+        choices=("turn", "barge_in", "tts_synth"),
+        default=None,
+        help="Filter by event type (repeatable)",
+    )
+    diag_p.add_argument(
+        "--outcome",
+        type=str,
+        default=None,
+        help="Filter turn records by decision outcome (e.g. ECHO_DROP, AGENT_ERR, DIRECT_RESPOND)",
+    )
+    diag_p.add_argument(
+        "--errors",
+        action="store_true",
+        help="Show only errors, warnings, echo drops, camera skips, and barge-ins",
+    )
+    diag_p.add_argument("--json", dest="as_json", action="store_true", help="Output raw JSON records")
+    diag_p.add_argument(
+        "--fixture",
+        action="store_true",
+        help="Export records as replay/regression test fixture JSON",
+    )
+    diag_p.add_argument("--trace-file", type=str, default=None, help="Override path to turns.jsonl")
 
     tts_p = sub.add_parser("tts-test", help="Benchmark and listen to TTS (Vercel AI Gateway ElevenLabs Flash / Supertonic / Kokoro)")
     tts_p.add_argument("text", nargs="?", default="こんにちは、音声テストです。自然な速さと音量で聞こえていますか？", help="Japanese text to speak")
@@ -288,6 +326,26 @@ def main(argv: list[str] | None = None) -> None:
         asyncio.run(_run_db_recent(settings, minutes=args.minutes, limit=args.limit))
     elif args.command == "db-search":
         asyncio.run(_run_db_search(settings, query=args.query, limit=args.limit))
+    elif args.command == "diag-turns":
+        trace_path = (
+            Path(os.path.abspath(os.path.expanduser(args.trace_file)))
+            if args.trace_file
+            else resolve_app_path(settings.turn_trace_path)
+        )
+        records = read_recent_traces(
+            trace_path,
+            last=args.last,
+            event_types=set(args.event_types) if args.event_types else None,
+            outcome=args.outcome,
+            errors_only=bool(args.errors),
+        )
+        if args.fixture:
+            fixtures = [export_replay_fixture(r) for r in records]
+            print(json.dumps(fixtures, ensure_ascii=False, indent=2))
+        elif args.as_json:
+            print(json.dumps(records, ensure_ascii=False, indent=2))
+        else:
+            print(format_trace_summary(records))
     elif args.command == "tts-test":
         asyncio.run(
             _run_tts_test(

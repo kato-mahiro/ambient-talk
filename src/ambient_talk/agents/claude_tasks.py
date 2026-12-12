@@ -265,7 +265,10 @@ class OpusTaskManager:
             "なお、rm -rf / やディスク破壊・/usr/share/omarchy/ 変更などの致命的な破壊コマンドは絶対に実行しないでください。\n"
             "周囲の会話ログ・過去の発言を調べる場合は、以下のコマンドが使えます:\n"
             f"  - 直近の発言ログ取得: {self.cli_bin} db-recent --minutes 10 --limit 30\n"
-            f"  - キーワード全文検索: {self.cli_bin} db-search \"検索語\" --limit 15"
+            f"  - キーワード全文検索: {self.cli_bin} db-search \"検索語\" --limit 15\n"
+            "音声対話の挙動（遅延・エコー・バージイン・聞き流し判定の原因）を診断する場合は以下が使えます:\n"
+            f"  - 直近ターンの構造化診断: {self.cli_bin} diag-turns --last 10\n"
+            f"  - 問題・エコー・バージイン抽出: {self.cli_bin} diag-turns --errors --last 15"
         )
         if self.extra_instructions:
             guard += f"\n\n{self.extra_instructions}"

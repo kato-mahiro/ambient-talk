@@ -37,30 +37,26 @@ class BargeInMixin:
         "ちょっと待", "うるさい", "黙って", "だまって", "静かに",
     )
 
-    def _should_barge_in_on_partial(self, plain: str, faces_now: list[dict]) -> bool:
-        """Owner visibly talking over TTS -> stop right away (no endpoint / Claude wait).
-
-        Requires the owner's face with LR-ASD mouth_moving, and ignores bare backchannels
-        ("うん", "なるほど") so the partial must grow into real speech first.
-        """
+    def _evaluate_partial_barge_in(self, plain: str, faces_now: list[dict]) -> tuple[bool, str]:
+        """Evaluate partial-STT barge-in and return `(should_stop, reason)`."""
         if not getattr(self.settings, "barge_in_on_owner_mouth", True):
-            return False
+            return False, "disabled"
         norm = "".join(ch for ch in plain if ch.isalnum())
         if not norm or norm in self._BACKCHANNEL_PARTIALS:
-            return False
+            return False, "backchannel_exact"
         if getattr(self.settings, "barge_in_ignore_backchannel", True) and BargeInMixin._is_backchannel_only(
             self, norm, to_hiragana_reading(plain)
         ):
-            return False
+            return False, "backchannel_only"
         # Own TTS picked up by STT (exact / prefix / contained, raw + kana) -> never stop for it.
         guard = self.echo_guard
         if guard.text_echo_similarity(plain, to_hiragana_reading(plain)) >= guard.similarity_threshold:
-            return False
+            return False, "echo_exact"
         # Fuzzy match (STT-garbled echo of what we are/were saying) for short partials.
         fuzzy_th = float(getattr(self.settings, "barge_in_echo_fuzzy_threshold", 0.72))
         if fuzzy_th > 0 and len(norm) <= int(getattr(self.settings, "barge_in_echo_fuzzy_max_chars", 24)):
             if guard.fuzzy_echo_similarity(plain, to_hiragana_reading(plain)) >= fuzzy_th:
-                return False
+                return False, "echo_fuzzy"
         # (b) calling the agent by name stops TTS even without face evidence.
         aliases = [
             a.strip()
@@ -71,7 +67,7 @@ class BargeInMixin:
         if wake:
             aliases.append(wake)
         if any(a in norm for a in aliases):
-            return True
+            return True, "call_word"
         # Grace period right after TTS starts: only the name (above) or a stop word may cut it off.
         grace = float(getattr(self.settings, "barge_in_grace_sec", 1.5))
         since = float(getattr(getattr(self, "tts", None), "speaking_since", 0.0) or 0.0)
@@ -79,16 +75,27 @@ class BargeInMixin:
         # (c) a long enough utterance is treated as a real interruption (0 disables).
         long_chars = int(getattr(self.settings, "barge_in_long_chars", 40))
         if long_chars > 0 and len(norm) >= long_chars and not in_grace:
-            return True
+            return True, "long_utterance"
         # (a) owner's face visibly talking: short / camera-less / other-speaker partials never stop.
         if not self._has_owner_face(faces_now, mouth_moving=True):
-            return False
+            return False, "no_owner_mouth"
         # Stop words need the owner's mouth too (background TV saying "待って" must not cut us off).
         if any(w in norm for w in self._STOP_INTENT_WORDS):
-            return True
+            return True, "stop_word"
         if in_grace:
-            return False
-        return len(norm) >= int(getattr(self.settings, "barge_in_min_chars", 4))
+            return False, "in_grace"
+        if len(norm) >= int(getattr(self.settings, "barge_in_min_chars", 4)):
+            return True, "owner_mouth_min_chars"
+        return False, "too_short"
+
+    def _should_barge_in_on_partial(self, plain: str, faces_now: list[dict]) -> bool:
+        """Owner visibly talking over TTS -> stop right away (no endpoint / Claude wait).
+
+        Requires the owner's face with LR-ASD mouth_moving, and ignores bare backchannels
+        ("うん", "なるほど") so the partial must grow into real speech first.
+        """
+        should_stop, _reason = BargeInMixin._evaluate_partial_barge_in(self, plain, faces_now)
+        return should_stop
 
     _BACKCHANNEL_TOKENS = (
         "うん", "ううん", "はい", "ええ", "へえ", "へー", "へぇ", "ほう", "ほー", "ふーん", "ふうん", "ふむ",
@@ -211,11 +218,19 @@ class BargeInMixin:
                 return True
         return False
 
-    def _trigger_partial_barge_in(self, plain: str) -> None:
+    def _trigger_partial_barge_in(
+        self,
+        plain: str,
+        *,
+        reason: str = "partial",
+        faces: list[dict] | None = None,
+    ) -> None:
         if self._partial_barge_task is not None and not self._partial_barge_task.done():
             return
-        self._log(f"[BARGE-IN] オーナー発話を検知 (途中結果) -> 即TTS停止: {plain[:30]}")
-        self._partial_barge_task = asyncio.create_task(self.barge_in_stop())
+        self._log(f"[BARGE-IN] オーナー発話を検知 (途中結果/{reason}) -> 即TTS停止: {plain[:30]}")
+        self._partial_barge_task = asyncio.create_task(
+            self.barge_in_stop(source="partial", reason=reason, partial_text=plain, faces=faces)
+        )
 
 
     def _remember_interruption(self, snap: SpeechInterruption | None, *, source: str) -> None:
@@ -263,8 +278,30 @@ class BargeInMixin:
         if snap is not None and self._pending_interruption is None:
             self._pending_interruption = snap
 
-    async def barge_in_stop(self) -> None:
+    async def barge_in_stop(
+        self,
+        *,
+        source: str = "barge-in",
+        reason: str = "",
+        partial_text: str = "",
+        faces: list[dict] | None = None,
+    ) -> None:
         """Immediately halt TTS playback and cancel any ongoing main Claude generation."""
-        self._remember_interruption(self.tts.stop(), source="barge-in")
+        snap = self.tts.stop()
+        self._remember_interruption(snap, source=source)
         cancelled = await self.claude_main.cancel_current()
         self._log(f"[BARGE-IN] 音声停止 (main_cancelled={cancelled})")
+        tracer = getattr(self, "turn_tracer", None)
+        if tracer is not None:
+            cfg_fn = getattr(self, "_effective_config_snapshot", None)
+            tracer.record_barge_in(
+                session_id=getattr(self, "session_id", ""),
+                source=source,
+                reason=reason,
+                partial_text=partial_text,
+                faces=faces,
+                spoken_before_stop=snap.spoken_text if isinstance(snap, SpeechInterruption) else "",
+                remaining_unspoken=snap.remaining_text if isinstance(snap, SpeechInterruption) else "",
+                main_cancelled=cancelled,
+                effective_config=cfg_fn() if callable(cfg_fn) else {},
+            )

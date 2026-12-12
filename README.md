@@ -178,7 +178,7 @@ uv run ambient-talk run --face     # 会話用の表情画面（大きな目の�
 
 TUI のキー: `Ctrl+M` スリープ/アクティブ切替、`Ctrl+S` TTS 停止、`Ctrl+Y` / `Ctrl+N` 承認 / 拒否、`Ctrl+↑/↓` 話しかけ閾値、`Ctrl+←/→` ASD 閾値、`Ctrl+Q` 終了。
 
-動作確認用コマンド: `check`、`stt-test`、`cam-test`、`asd-test`、`jev-test`、`tts-test`。過去の発話は `db-recent --minutes 10` と `db-search "キーワード"`。
+動作確認用コマンド: `check`、`stt-test`、`cam-test`、`asd-test`、`jev-test`、`tts-test`。過去の発話は `db-recent --minutes 10` と `db-search "キーワード"`。直近ターンの遅延・エコー・バージイン診断は `diag-turns --last 10`（`--errors` / `--json` / `--fixture` 対応）。
 
 ## 主な機能
 

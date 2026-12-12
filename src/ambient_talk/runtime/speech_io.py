@@ -337,6 +337,8 @@ class SpeechIoMixin:
                     self._set_live_stt(line)
                     if line:
                         plain = " ".join(s.text for s in (*final_segs, *prov_segs)).strip()
+                        if plain and (not self._recent_partials or self._recent_partials[-1] != plain):
+                            self._recent_partials.append(plain)
                         if self.tts.is_speaking:
                             if plain:
                                 sim = self.echo_guard.text_echo_similarity(plain)
@@ -350,8 +352,11 @@ class SpeechIoMixin:
                                     self._last_partial_ts = time.monotonic()
                                     # Direct mode never runs the Jev barge-in score, so stop here on
                                     # the partial instead of waiting for endpoint + Claude round-trip.
-                                    if self._should_barge_in_on_partial(plain, faces_now):
-                                        self._trigger_partial_barge_in(plain)
+                                    should_barge, barge_reason = self._evaluate_partial_barge_in(plain, faces_now)
+                                    if should_barge:
+                                        self._trigger_partial_barge_in(
+                                            plain, reason=barge_reason, faces=faces_now
+                                        )
                                         return
                                     # Ambient audio alone must never lower the volume: duck only
                                     # when enabled AND the owner is visibly speaking on camera.

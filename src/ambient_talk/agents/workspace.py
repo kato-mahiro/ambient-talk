@@ -147,6 +147,10 @@ def render_workspace_claude_md(
 - **過去の発言ログ検索（MySQL 8 / ngram 全文検索）**：
   - 直近の発言ログ取得：`{cli_bin} db-recent --minutes 10 --limit 30`
   - キーワード検索：`{cli_bin} db-search "検索語" --limit 15`
+- **音声対話の自己診断（構造化ターンログ `logs/turns.jsonl`）**：
+  - 直近ターンの診断サマリー：`{cli_bin} diag-turns --last 10`
+  - エラー・エコー・バージインの抽出：`{cli_bin} diag-turns --errors --last 15`
+  - リプレイ／回帰テスト用フィクスチャ出力：`{cli_bin} diag-turns --last 5 --fixture`
 
 ---
 
