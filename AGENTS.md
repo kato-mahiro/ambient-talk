@@ -26,6 +26,7 @@
    - 喋り方・反応スタイル: `<project>/.ambient-talk/response.md`（無ければ `~/.ambient-talk/response.md`）
    - プロジェクト作業方針・設定: `<project>/.ambient-talk/project.md`, `.ambient-talk/config.toml`
 4. **対象リポジトリ無汚染**: 永続セッションやキャッシュ等の状態ファイルは `~/.ambient-talk/projects/<key>/` へ外部保存し、作業対象フォルダ内には生成しない。
+5. **責務の分離**: `ambient-talk` 本体は音声 I/O・常時対話制御・エージェント接続に専念する。git ブランチ/worktree 運用、diff 確認、リポジトリ解析などはコーディングエージェントや既存ツールへ委ねる。
 
 ## 開発・検証コマンド
 
@@ -48,6 +49,7 @@ uv run ambient-talk diag-turns --errors --last 15
 
 ## 自己改変・コントリビュートのルール
 
+- **稼働中の本体を壊さない運用**: 稼働中の `ambient-talk` 自身に大きめの変更や実験的な修正を行う場合は、直接稼働ツリーを汚さず `git worktree` や別ブランチ上で作業し、テストと lint を通してからマージ・適用を提案する。
 - **検証必須**: コードを変更したら、変更範囲に関連するユニットテストを追加・実行し、`ruff check` に通ることを確認してから完了報告する。
 - **安全性とレイテンシの保護**:
   - `permissions.py` の禁止ルール・承認ルールを無断で緩和しない。
