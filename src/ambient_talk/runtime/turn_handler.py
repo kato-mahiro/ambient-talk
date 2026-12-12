@@ -581,7 +581,10 @@ class TurnHandlerMixin:
         except Exception as exc:
             if filler_task is not None:
                 filler_task.cancel()
-            self._log(f"[CLAUDE ERR] {exc}")
+            if filler_played.get("value"):
+                self.tts.stop()
+            self._log(f"[AGENT ERR] {exc}")
+            self._emit_chat("system", "ERR", f"エージェントエラー: {str(exc)[:200]}")
             self.tts.unduck()
             self._restore_interruption(interruption_snap)
             return
@@ -631,16 +634,32 @@ class TurnHandlerMixin:
             if filler_task is not None and not filler_task.done():
                 filler_task.cancel()
             if filler_played.get("value"):
-                # This turn resolved to "listen through": drop the queued/playing filler ack.
+                # Drop any queued/playing filler ack when no real reply was produced.
                 self.tts.stop()
-                self._log(f"[{ts}] 🔇 聞き流しのため相槌TTSを破棄 (filler)")
-            self._ambient_background_log.append(
-                {"speaker_label": primary_spk, "text": combined_raw, "ts": now_ts}
+                self._log(f"[{ts}] 🔇 応答なしのため相槌TTSを破棄 (filler)")
+            explicit_non_speech = (
+                res.is_silent
+                or turn_skip_tts
+                or bool(res.dispatched_tasks)
+                or bool(res.aborted_tasks)
+                or res.approve_tool
+                or res.deny_tool
             )
-            self._last_ambient_sent_to_claude_ts = max(self._last_ambient_sent_to_claude_ts, now_ts)
-            self._log(f"[{ts}] 🤫 聞き流し (Direct {claude_ms:.0f}ms) | [{primary_spk}] {combined_raw} (faces={face_names})")
-            self._emit_chat("system", "判定", f"🤫 聞き流し: {combined_raw}")
-            decision_label = "DIRECT_PROACTIVE" if res.dispatched_tasks else "DIRECT_SILENT"
+            if explicit_non_speech:
+                self._ambient_background_log.append(
+                    {"speaker_label": primary_spk, "text": combined_raw, "ts": now_ts}
+                )
+                self._last_ambient_sent_to_claude_ts = max(self._last_ambient_sent_to_claude_ts, now_ts)
+                self._log(f"[{ts}] 🤫 聞き流し (Direct {claude_ms:.0f}ms) | [{primary_spk}] {combined_raw} (faces={face_names})")
+                self._emit_chat("system", "判定", f"🤫 聞き流し: {combined_raw}")
+                decision_label = "DIRECT_PROACTIVE" if res.dispatched_tasks else "DIRECT_SILENT"
+            else:
+                snippet = " ".join((res.full_text or "").split())[:200] or "(empty)"
+                self._log(
+                    f"[{ts}] ⚠️ 応答異常（タグなし / Direct {claude_ms:.0f}ms）| [{primary_spk}] {combined_raw} -> raw={snippet}"
+                )
+                self._emit_chat("system", "WARN", f"⚠️ 応答異常（タグなし）: {snippet}")
+                decision_label = "DIRECT_PROTOCOL_WARN"
 
         if res.approve_tool and self.active_permission is not None:
             ok_auth, auth_reason = self._is_owner_voice_authorized(faces, is_manual=is_manual)
@@ -812,7 +831,8 @@ class TurnHandlerMixin:
                 on_speak=_on_speak,
             )
         except Exception as exc:
-            self._log(f"[CLAUDE ERR] {exc}")
+            self._log(f"[AGENT ERR] {exc}")
+            self._emit_chat("system", "ERR", f"エージェントエラー: {str(exc)[:200]}")
             self._restore_interruption(interruption_snap)
             return
 

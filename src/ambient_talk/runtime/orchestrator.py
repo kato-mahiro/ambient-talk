@@ -289,6 +289,7 @@ class AmbientOrchestrator(
             "obsidian_vault_dir": settings.obsidian_vault_dir,
             "cli_bin": detect_cli_executable(project_root),
             "extra_instructions": subagent_extra,
+            "protected_self_root": project_root if settings.protect_self_source_edits else None,
             "permission_timeout_sec": settings.permission_timeout_sec,
             "on_update": self._on_task_update,
             "on_complete": self._on_task_complete,

@@ -290,6 +290,7 @@ class ClaudeMainSession:
                 emitted_spoken: list[str] = []
                 cost_usd: float | None = None
                 got_result = False
+                api_error_detail: str | None = None
 
                 while True:
                     try:
@@ -330,17 +331,40 @@ class ClaudeMainSession:
                                             await on_speak(phrase)
                     elif ev_type == "assistant":
                         msg = event.get("message", {})
+                        chunk_texts: list[str] = []
                         for block in msg.get("content", []):
                             if block.get("type") == "text":
-                                assistant_chunks.append(block.get("text", ""))
+                                text_val = str(block.get("text", ""))
+                                chunk_texts.append(text_val)
+                                assistant_chunks.append(text_val)
+                        if event.get("is_api_error_message") or event.get("error"):
+                            err_code = str(event.get("error") or "api_error")
+                            err_body = " ".join(t.strip() for t in chunk_texts if t.strip())
+                            api_error_detail = f"{err_code}: {err_body}" if err_body else err_code
                     elif ev_type == "result":
                         cost_usd = event.get("total_cost_usd")
-                        if not assistant_chunks and not streamed_deltas and isinstance(event.get("result"), str):
-                            assistant_chunks.append(event["result"])
+                        result_str = event.get("result") if isinstance(event.get("result"), str) else ""
+                        if not assistant_chunks and not streamed_deltas and result_str:
+                            assistant_chunks.append(result_str)
+                        if (
+                            event.get("is_error")
+                            or event.get("terminal_reason") == "api_error"
+                            or str(event.get("subtype") or "").startswith("error")
+                        ):
+                            api_error_detail = (
+                                result_str.strip()
+                                or api_error_detail
+                                or str(event.get("subtype") or event.get("terminal_reason") or "unknown error")
+                            )
                         got_result = True
                         break
 
                 full_text = ("".join(assistant_chunks) or "".join(streamed_deltas)).strip()
+
+                if api_error_detail:
+                    if self.on_log:
+                        self.on_log(f"[CLAUDE API ERR] {api_error_detail[:500]}")
+                    raise RuntimeError(f"Claude API error: {api_error_detail}")
 
                 if not got_result:
                     rc = await proc.wait()
@@ -356,6 +380,9 @@ class ClaudeMainSession:
                     if self.on_log:
                         self.on_log(f"claude main exited unexpectedly ({rc}): {stderr_data[-500:]}")
                     raise RuntimeError(f"claude exited unexpectedly ({rc}): {stderr_data}")
+
+                if not full_text:
+                    raise RuntimeError("Claude returned an empty response")
 
                 if emitted_via_stream and not silent_mode:
                     for phrase in stream_parser.flush():

@@ -88,14 +88,25 @@ class ApprovalMixin:
     # A dispatch goal that touches these paths/words edits ambient-talk itself.
     _SELF_MODIFY_PATH_MARKERS = (
         "src/ambient_talk/",
+        ".ambient-talk/",
         ".env",
+        "pyproject.toml",
         "config.py",
         "orchestrator.py",
-        "clients/",
-        "audio/",
+        "agents/",
+        "cli/",
+        "perception/",
         "runtime/",
+        "storage/",
+        "stt/",
+        "tools/",
+        "tts/",
+        "tui/",
+        "response.md",
+        "project.md",
+        "agents.md",
     )
-    _SELF_MODIFY_WORDS = ("設定", "実装", "コード")
+    _SELF_MODIFY_WORDS = ("設定", "実装", "コード", "自己改変")
 
     @classmethod
     def _is_self_modification_goal(cls, goal: str) -> bool:

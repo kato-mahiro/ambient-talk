@@ -8,3 +8,5 @@ lint_command = "uv run ruff check ."
 [settings]
 # Ask the owner before running a self-modification background task
 subagent_confirm_on_self_modify = true
+# Ask the owner before directly editing running ambient-talk source/config files
+protect_self_source_edits = true

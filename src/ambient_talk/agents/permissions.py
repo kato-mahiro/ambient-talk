@@ -108,16 +108,52 @@ def _short_label(text: str, limit: int = 80) -> str:
     return flat if len(flat) <= limit else flat[: limit - 1] + "…"
 
 
-def classify_tool_permission(tool_name: str, tool_input: dict[str, Any]) -> PermissionDecision:
+_SELF_PROTECTED_REL_PREFIXES: tuple[str, ...] = (
+    "src/ambient_talk/",
+    ".ambient-talk/",
+)
+_SELF_PROTECTED_REL_FILES: frozenset[str] = frozenset(
+    {
+        "pyproject.toml",
+        "AGENTS.md",
+    }
+)
+
+
+def _is_protected_self_path(norm_path: str, protected_self_root: str | Path | None) -> bool:
+    """Return True when `norm_path` points to a protected file inside the running ambient-talk repo."""
+    if not norm_path or protected_self_root is None:
+        return False
+    try:
+        target = Path(norm_path).resolve()
+        root = Path(os.path.abspath(os.path.expanduser(str(protected_self_root)))).resolve()
+        rel = target.relative_to(root).as_posix()
+    except ValueError:
+        return False
+    if rel in _SELF_PROTECTED_REL_FILES:
+        return True
+    return any(rel.startswith(prefix) for prefix in _SELF_PROTECTED_REL_PREFIXES)
+
+
+def classify_tool_permission(
+    tool_name: str,
+    tool_input: dict[str, Any],
+    *,
+    protected_self_root: str | Path | None = None,
+) -> PermissionDecision:
     """Classify whether a Claude/ACP sub-agent tool call is auto-allowed, asks user, or is hard-denied.
 
     Policy (per user preference):
     - Auto-allow normal reads, normal edits (Obsidian/projects/home), and normal safe Bash commands.
     - Ask user (voice + TUI) for deletion, sudo/system control, external sending, and sensitive files.
+    - When `protected_self_root` is provided, also ask before directly editing running ambient-talk
+      source/config files under that root (worktrees outside that root remain unaffected).
     - Hard-deny catastrophic destructive operations (rm -rf /, disk wipe, /usr/share/omarchy/).
     - When AMBIENT_AUTO_APPROVE=true, any "ask" decision is converted to "allow" (hard-deny remains active).
     """
-    decision = _classify_tool_permission_inner(tool_name, tool_input)
+    decision = _classify_tool_permission_inner(
+        tool_name, tool_input, protected_self_root=protected_self_root
+    )
     if decision.action == "ask" and os.environ.get("AMBIENT_AUTO_APPROVE", "").strip().lower() in (
         "1",
         "true",
@@ -128,7 +164,12 @@ def classify_tool_permission(tool_name: str, tool_input: dict[str, Any]) -> Perm
     return decision
 
 
-def _classify_tool_permission_inner(tool_name: str, tool_input: dict[str, Any]) -> PermissionDecision:
+def _classify_tool_permission_inner(
+    tool_name: str,
+    tool_input: dict[str, Any],
+    *,
+    protected_self_root: str | Path | None = None,
+) -> PermissionDecision:
     if tool_name in _AUTO_ALLOW_TOOLS:
         return PermissionDecision("allow", "read-only/internal tool", "", tool_name)
 
@@ -170,6 +211,14 @@ def _classify_tool_permission_inner(tool_name: str, tool_input: dict[str, Any]) 
                     f"重要な設定ファイル {fname} を書き換えてもいい？",
                     detail,
                 )
+
+        if _is_protected_self_path(norm, protected_self_root):
+            return PermissionDecision(
+                "ask",
+                "稼働中の ambient-talk 本体ファイルの直接編集",
+                f"稼働中の本体ファイル {fname} を直接書き換えてもいい？",
+                detail,
+            )
 
         return PermissionDecision("allow", "standard file edit", "", detail)
 

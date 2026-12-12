@@ -367,10 +367,21 @@ class AcpMainSession(_AcpTransport):
                     self._log(f"acp main failed: {exc} {stderr[-300:]}")
                     raise
                 self._collecting = False
-                stop = str((result or {}).get("stopReason") or "")
+                res_dict = result if isinstance(result, dict) else {}
+                stop = str(res_dict.get("stopReason") or "")
                 full_text = "".join(self._chunks).strip()
                 if self._cancel_requested or stop == "cancelled":
                     return self._result(full_text, cancelled=True)
+                if res_dict.get("isError") or res_dict.get("error"):
+                    err_detail = str(res_dict.get("error") or full_text or "ACP session/prompt error")
+                    self._log(f"[ACP API ERR] {err_detail[:500]}")
+                    raise RuntimeError(f"ACP error: {err_detail}")
+                if stop and stop not in ("end_turn", "max_tokens", "max_turn_requests"):
+                    err_detail = f"ACP stopReason={stop}" + (f": {full_text[:300]}" if full_text else "")
+                    self._log(f"[ACP ERR] {err_detail[:500]}")
+                    raise RuntimeError(err_detail)
+                if not full_text:
+                    raise RuntimeError("ACP agent returned an empty response")
                 if self._parser is not None and self._on_speak is not None:
                     for phrase in self._parser.flush():
                         self._spoken.append(phrase)

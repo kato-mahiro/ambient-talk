@@ -34,6 +34,7 @@ class OpusTaskManager:
         obsidian_vault_dir: str = "",
         cli_bin: str | None = None,
         extra_instructions: str = "",
+        protected_self_root: Path | str | None = None,
         permission_timeout_sec: float = 90.0,
         on_update: Callable[[BackgroundTask], Awaitable[None]] | None = None,
         on_complete: Callable[[BackgroundTask], Awaitable[None]] | None = None,
@@ -48,6 +49,11 @@ class OpusTaskManager:
         )
         self.cli_bin = cli_bin or detect_cli_executable(detect_project_root())
         self.extra_instructions = extra_instructions.strip()
+        self.protected_self_root: Path | None = (
+            Path(os.path.abspath(os.path.expanduser(str(protected_self_root))))
+            if protected_self_root is not None
+            else None
+        )
         self.permission_timeout_sec = permission_timeout_sec
         self.on_update = on_update
         self.on_complete = on_complete
@@ -180,7 +186,9 @@ class OpusTaskManager:
         Returns (allow, deny_message), or None when the task was aborted while waiting.
         Shared by the Claude stream-json backend and the ACP backend.
         """
-        decision = classify_tool_permission(tool_name, tool_input)
+        decision = classify_tool_permission(
+            tool_name, tool_input, protected_self_root=self.protected_self_root
+        )
 
         if decision.action == "allow":
             return True, ""
@@ -320,6 +328,7 @@ class OpusTaskManager:
 
             final_chunks: list[str] = []
             got_result = False
+            api_error_detail: str | None = None
             while True:
                 raw_line = await proc.stdout.readline()
                 if not raw_line:
@@ -337,6 +346,7 @@ class OpusTaskManager:
                     await self._handle_control_request(task, proc, event)
                 elif ev_type == "assistant":
                     msg = event.get("message", {})
+                    chunk_texts: list[str] = []
                     for block in msg.get("content", []):
                         btype = block.get("type")
                         if btype == "tool_use":
@@ -344,10 +354,27 @@ class OpusTaskManager:
                             if self.on_update:
                                 await self.on_update(task)
                         elif btype == "text":
-                            final_chunks.append(block.get("text", ""))
+                            txt = str(block.get("text", ""))
+                            chunk_texts.append(txt)
+                            final_chunks.append(txt)
+                    if event.get("is_api_error_message") or event.get("error"):
+                        err_code = str(event.get("error") or "api_error")
+                        err_body = " ".join(t.strip() for t in chunk_texts if t.strip())
+                        api_error_detail = f"{err_code}: {err_body}" if err_body else err_code
                 elif ev_type == "result":
-                    if isinstance(event.get("result"), str) and event["result"].strip():
-                        final_chunks = [event["result"].strip()]
+                    result_str = event.get("result") if isinstance(event.get("result"), str) else ""
+                    if result_str.strip():
+                        final_chunks = [result_str.strip()]
+                    if (
+                        event.get("is_error")
+                        or event.get("terminal_reason") == "api_error"
+                        or str(event.get("subtype") or "").startswith("error")
+                    ):
+                        api_error_detail = (
+                            result_str.strip()
+                            or api_error_detail
+                            or str(event.get("subtype") or event.get("terminal_reason") or "unknown error")
+                        )
                     got_result = True
                     break
 
@@ -367,7 +394,13 @@ class OpusTaskManager:
                 return
 
             task.finished_at = time.monotonic()
-            if got_result or rc == 0:
+            if api_error_detail:
+                task.status = "failed"
+                task.current_step = "api error"
+                task.result_text = api_error_detail
+                if self.on_permission_log:
+                    self.on_permission_log(f"task {task.task_id} API error: {api_error_detail[:500]}")
+            elif got_result or rc == 0:
                 task.status = "completed"
                 task.current_step = "done"
                 task.result_text = "\n".join(final_chunks).strip() or "作業を完了しました。"

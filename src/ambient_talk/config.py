@@ -177,6 +177,8 @@ class Settings(BaseSettings):
     # オーナー自身のツール（ambient-talk）の設定・実装を書き換える「自己改変」タスクだけは、
     # 起動前に必ず確認する。False = 自己改変でも確認しない。
     subagent_confirm_on_self_modify: bool = False
+    # True: 稼働中の ambient-talk 本体ファイル（src/ambient_talk/ 等）への直接編集時にツール承認を求める
+    protect_self_source_edits: bool = False
     # 同様に、裏タスクを止める前にも確認する。False = 確認せず即停止（旧挙動）。
     subagent_confirm_before_stop: bool = False
     # 確認の返事を待つ秒数。過ぎたら「許可なし」として起動/停止しない（安全側）。

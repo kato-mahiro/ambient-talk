@@ -372,7 +372,11 @@ class _AcpConnection(_AcpTransport):
             "session/prompt",
             {"sessionId": self.session_id, "prompt": [{"type": "text", "text": prompt}]},
         )
-        stop = str((result or {}).get("stopReason") or "")
+        res_dict = result if isinstance(result, dict) else {}
+        stop = str(res_dict.get("stopReason") or "")
+        if res_dict.get("isError") or res_dict.get("error"):
+            err_detail = str(res_dict.get("error") or "".join(self.chunks).strip() or "ACP session/prompt error")
+            raise RuntimeError(f"ACP error: {err_detail}")
         if (
             stop
             and stop not in ("end_turn", "max_tokens", "max_turn_requests")

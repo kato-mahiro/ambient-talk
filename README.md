@@ -43,7 +43,7 @@ flowchart LR
 - `runtime/` … 実行時制御。`orchestrator.py`（全体制御）、`speech_io.py`（STT/スリープ復帰）、`turn_handler.py`（発話処理と応答）、`barge_in.py`（割り込み・相槌・フィラー）、`approval.py`（承認・確認フロー）、`subagents.py`（裏タスク管理）、`report_arbiter.py`（報告タイミング調停）
 - `stt/` … 音声認識。`soniox.py`、`elevenlabs.py`、`local_shadow.py`（ローカル影 STT）、`wake_monitor.py`（SLEEP 中の呼びかけ監視）
 - `tts/` … 音声合成・出力。`player.py`（先読み再生・音量正規化・進捗追跡）、`gateway.py` / `supertonic.py` / `kokoro.py` / `voicevox.py`、`echo_guard.py`（自己発話エコー除去）、`sound_cues.py`（効果音）
-- `agents/` … 頭脳と裏エージェント。`protocol.py`（`<speak>` 等のプロトコル解析）、`claude_session.py` / `claude_tasks.py`（Claude Code）、`acp_transport.py` / `acp_session.py` / `acp_tasks.py`（ACP/OpenCode）、`permissions.py`（操作の許可/確認/禁止判定）、`workspace.py`（専用ワークスペース生成）、`jev.py` / `decision.py`（Jev 事前フィルタ）
+- `agents/` … 頭脳と裏エージェント。`protocol.py`（`<speak>` 等のプロトコル解析）、`presets.py`（エージェント選択プリセット）、`instructions.py`（`response.md` / `project.md` / `config.toml` の読み込み）、`claude_session.py` / `claude_tasks.py`（Claude Code）、`acp_transport.py` / `acp_session.py` / `acp_tasks.py`（ACP/OpenCode）、`permissions.py`（操作の許可/確認/禁止判定）、`workspace.py`（作業フォルダ・状態ディレクトリ管理）、`jev.py` / `decision.py`（Jev 事前フィルタ）
 - `perception/` … 顔 ID・視線・口（`face.py`）、LR-ASD（`asd.py`）、顔登録（`registry.py`）、カメラワーカー（`camera_worker.py`）、モデル自動 DL（`models.py`）
 - `storage/mysql_store.py` … 発話ログ（`sql/init.sql` がスキーマ）
 - `tui/` … デバッグ TUI（`app.py`）と表情画面（`face.py`, `face_art.py`）

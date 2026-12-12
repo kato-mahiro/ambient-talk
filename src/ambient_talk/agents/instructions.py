@@ -51,6 +51,7 @@ ALLOWED_PROJECT_SETTING_KEYS: frozenset[str] = frozenset(
         "subagent_confirm_before_start",
         "subagent_confirm_on_self_modify",
         "subagent_confirm_before_stop",
+        "protect_self_source_edits",
         "report_offer_enabled",
         "report_offer_silence_sec",
         "acp_main_readonly_tools_enabled",
@@ -107,9 +108,9 @@ def _trim_text(text: str, limit: int) -> str:
 
 
 def _read_text_if_exists(path: Path, *, limit: int) -> str:
-    if not path.is_file():
-        return ""
     try:
+        if not path.is_file():
+            return ""
         return _trim_text(path.read_text(encoding="utf-8"), limit)
     except OSError:
         return ""
