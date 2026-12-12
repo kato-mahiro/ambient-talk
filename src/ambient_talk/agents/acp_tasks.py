@@ -67,11 +67,19 @@ class AcpTaskManager(OpusTaskManager):
             trust_unverified=trust_unverified,
         )
 
-    def dispatch(self, goal: str, *, model: str | None = None, proactive: bool = False) -> BackgroundTask:
+    def dispatch(
+        self,
+        goal: str,
+        *,
+        model: str | None = None,
+        proactive: bool = False,
+        resume_task_id: str | None = None,
+    ) -> BackgroundTask:
         eff = (model or "").strip()
-        if eff.lower() in _CLAUDE_ALIASES:
-            eff = self.default_model or "acp"
-        return super().dispatch(goal, model=eff, proactive=proactive)
+        eff_model = None if (not eff or eff.lower() in _CLAUDE_ALIASES) else eff
+        return super().dispatch(
+            goal, model=eff_model, proactive=proactive, resume_task_id=resume_task_id
+        )
 
     def _log(self, msg: str) -> None:
         if self.on_permission_log:
@@ -98,7 +106,11 @@ class AcpTaskManager(OpusTaskManager):
             assert proc.stderr is not None
             stderr_task = asyncio.create_task(_drain_stderr(proc.stderr))
             conn = _AcpConnection(self, task, proc)
-            text = await conn.run_turn(self._build_prompt(task))
+            text = await conn.run_turn(
+                self._build_prompt(task, resumed=False),
+                resume_session_id=task.resume_session_id,
+                resume_prompt=self._build_prompt(task, resumed=True),
+            )
 
             if task.status == "aborted":
                 return
@@ -136,8 +148,15 @@ class AcpTaskManager(OpusTaskManager):
             if task.status in ("completed", "failed") and self.on_complete:
                 await self.on_complete(task)
 
-    def _build_prompt(self, task: BackgroundTask) -> str:
+    def _build_prompt(self, task: BackgroundTask, *, resumed: bool = False) -> str:
         # ACP agents may not support systemPrompt (OpenCode v2.4.5 does not advertise it),
         # so the guard instructions are prepended to the first user message instead.
+        if resumed:
+            return task.goal
+        if task.fallback_context:
+            return (
+                f"<instructions>\n{self._build_guard(task)}\n</instructions>\n\n"
+                f"{task.fallback_context}\n\n[今回の追加指示]\n{task.goal}"
+            )
         return f"<instructions>\n{self._build_guard(task)}\n</instructions>\n\n{task.goal}"
 

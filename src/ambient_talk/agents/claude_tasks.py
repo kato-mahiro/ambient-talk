@@ -73,11 +73,55 @@ class OpusTaskManager:
     def pending_reports(self) -> list[BackgroundTask]:
         return [t for t in self.tasks.values() if t.status in ("completed", "failed") and not t.reported]
 
-    def dispatch(self, goal: str, *, model: str | None = None, proactive: bool = False) -> BackgroundTask:
+    def _resolve_resume(self, resume_task_id: str | None) -> tuple[BackgroundTask | None, str | None, str]:
+        """Resolve a previous task to continue, returning (parent, session_id, fallback_context)."""
+        rid = (resume_task_id or "").strip()
+        if not rid:
+            return None, None, ""
+        parent = self.tasks.get(rid)
+        if parent is None:
+            if self.on_permission_log:
+                self.on_permission_log(
+                    f"[SUBAGENT] resume 対象のタスク {rid} が見つからないため新規セッションで実行します"
+                )
+            return None, None, ""
+        if parent.status == "running":
+            if self.on_permission_log:
+                self.on_permission_log(
+                    f"[SUBAGENT] {rid} はまだ実行中のため既存セッションへ接続せず新規セッションで実行します"
+                )
+            return None, None, ""
+        parent_sid = (parent.session_id or "").strip() or None
+        prev_result = (parent.result_text or "").strip()[:800]
+        fallback_context = (
+            f"[前回タスク {parent.task_id} からの引き継ぎ（status={parent.status}）]\n"
+            f"前回の指示: {parent.goal}\n"
+            f"前回の結果: {prev_result or '(なし)'}"
+        )
+        return parent, parent_sid, fallback_context
+
+    def dispatch(
+        self,
+        goal: str,
+        *,
+        model: str | None = None,
+        proactive: bool = False,
+        resume_task_id: str | None = None,
+    ) -> BackgroundTask:
         self._seq += 1
         task_id = f"t{self._seq:02d}"
-        eff_model = model or self.model
-        task = BackgroundTask(task_id=task_id, goal=goal, model=eff_model, proactive=proactive)
+        parent, resume_sid, fallback_ctx = self._resolve_resume(resume_task_id)
+        eff_model = model or (parent.model if parent is not None else self.model)
+        task = BackgroundTask(
+            task_id=task_id,
+            goal=goal,
+            model=eff_model,
+            proactive=proactive,
+            parent_task_id=parent.task_id if parent is not None else None,
+            resume_session_id=resume_sid,
+            fallback_context=fallback_ctx,
+            turn_count=(parent.turn_count + 1) if parent is not None else 1,
+        )
         self.tasks[task_id] = task
         runner = asyncio.create_task(self._run_task(task))
         self._runners.add(runner)
@@ -304,6 +348,14 @@ class OpusTaskManager:
         ]
         for extra_dir in self.add_dirs:
             cmd.extend(["--add-dir", extra_dir])
+        if task.resume_session_id:
+            cmd.extend(["--resume", task.resume_session_id])
+
+        user_prompt = (
+            f"{task.fallback_context}\n\n[今回の追加指示]\n{task.goal}"
+            if (not task.resume_session_id and task.fallback_context)
+            else task.goal
+        )
 
         proc: asyncio.subprocess.Process | None = None
         stderr_task: asyncio.Task[str] | None = None
@@ -323,7 +375,7 @@ class OpusTaskManager:
             stderr_task = asyncio.create_task(_drain_stderr(proc.stderr))
 
             init_msg = json.dumps(
-                {"type": "user", "message": {"role": "user", "content": task.goal}},
+                {"type": "user", "message": {"role": "user", "content": user_prompt}},
                 ensure_ascii=False,
             )
             proc.stdin.write((init_msg + "\n").encode("utf-8"))
@@ -343,6 +395,10 @@ class OpusTaskManager:
                     event = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+
+                sid = event.get("session_id")
+                if isinstance(sid, str) and sid.strip():
+                    task.session_id = sid.strip()
 
                 ev_type = event.get("type")
                 if ev_type == "control_request":

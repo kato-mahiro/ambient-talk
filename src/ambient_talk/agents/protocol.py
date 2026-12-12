@@ -19,9 +19,10 @@ _STOP_TTS_RE = re.compile(r"<stop_tts\s*/?>", re.IGNORECASE)
 _APPROVE_TOOL_RE = re.compile(r"<approve_tool\s*/?>", re.IGNORECASE)
 _DENY_TOOL_RE = re.compile(r"<deny_tool\s*/?>", re.IGNORECASE)
 _DISPATCH_RE = re.compile(
-    r'<dispatch_task(?:\s+model="(?P<model>[^"]+)")?\s*>(?P<goal>.*?)</dispatch_task>',
+    r'<dispatch_task(?P<attrs>(?:\s+[a-zA-Z_][a-zA-Z0-9_-]*="[^"]*")*)\s*>(?P<goal>.*?)</dispatch_task>',
     re.DOTALL,
 )
+_DISPATCH_ATTR_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]*)"')
 _ABORT_RE = re.compile(r"<abort_task>(.*?)</abort_task>", re.DOTALL)
 _CODE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
 _URL_RE = re.compile(r"https?://\S+")
@@ -85,6 +86,7 @@ MAIN_SYSTEM_PROMPT = """あなたは PC 上で常駐する音声対話エージ�
    - 本格的なコード実装・設計・複雑な調査・複数ファイル編集 → <dispatch_task model="opus">具体的な作業指示</dispatch_task>
    ※裏エージェントは Obsidian Vault（設定されている場合）やこの PC のファイル読み書き・コマンド実行を自由に行え、削除や sudo など危険な操作のときだけ自動で音声承認を求めます。
    ※委譲時は <speak>了解、裏で調べておくね。</speak> のように短く即答してください。
+   ※直近で完了・失敗・中断した裏タスク（タスク状況に ID と「継続可」が表示されているもの）に対する追加修正・再テスト・続きの作業を頼まれたときは、新規起動せず <dispatch_task resume="タスクID">追加の指示</dispatch_task> で前回セッションを引き継いでください（実行中のタスクには resume を使わないこと）。
 7. 実行中の裏タスクを止めてと言われたら <abort_task>タスクID または all</abort_task> を出力してください。
 8. ユーザー（オーナー）の質問や依頼（自分のPC環境・Obsidianメモ・アカウント名・設定・ファイル確認・コマンド実行など）には素直に従ってください。「他人が聞いているかもしれないから答えない」といった過剰な拒否は不要です。
 9. システムから [PROACTIVE_SILENT] と指示された場合は黙聴モードです。<speak> タグは絶対に出力せず、裏で先回り調査や下準備をしておく価値があるときだけ <dispatch_task model="sonnet"> または <dispatch_task model="opus"> を静かに出力してください。
@@ -159,6 +161,7 @@ def extract_speak_segments(text: str) -> list[str]:
 class DispatchedSpec:
     goal: str
     model: str | None = None  # "sonnet" | "opus" | None (use default)
+    resume_task_id: str | None = None  # e.g. "t01" to continue an existing task's session
 
 
 _SPEAK_OPEN = "<speak>"
@@ -350,9 +353,11 @@ def extract_dispatch_tasks(text: str) -> list[DispatchedSpec]:
         goal = m.group("goal").strip()
         if not goal:
             continue
-        raw_model = (m.group("model") or "").strip().lower()
+        attrs = {k.lower(): v.strip() for k, v in _DISPATCH_ATTR_RE.findall(m.group("attrs") or "")}
+        raw_model = attrs.get("model", "").lower()
         model = raw_model if raw_model in ("haiku", "sonnet", "opus") else None
-        specs.append(DispatchedSpec(goal=goal, model=model))
+        resume_task_id = attrs.get("resume") or None
+        specs.append(DispatchedSpec(goal=goal, model=model, resume_task_id=resume_task_id))
     return specs
 
 
@@ -404,6 +409,11 @@ class BackgroundTask:
     started_at: float = field(default_factory=time.monotonic)
     finished_at: float | None = None
     reported: bool = False
+    session_id: str | None = None
+    parent_task_id: str | None = None
+    resume_session_id: str | None = None
+    fallback_context: str = ""
+    turn_count: int = 1
 
 
 def _summarize_tool_use(block: dict) -> str:

@@ -32,17 +32,41 @@ class SubagentMixin:
                 stopped = await self.opus_manager.abort(abort_target)
                 self._log(f"  [OPUS ABORT] {abort_target} -> stopped={stopped}")
             for spec in dispatched:
-                if self._is_duplicate_dispatch(spec.goal):
+                resume_id = getattr(spec, "resume_task_id", None)
+                parent_task = self.opus_manager.tasks.get(resume_id) if resume_id else None
+                if parent_task is not None and parent_task.status == "running":
+                    self._log(
+                        f"  ⏭️ [DISPATCH SKIP] {resume_id} はまだ実行中のため継続起動しません: {spec.goal[:60]}"
+                    )
                     continue
-                self_mod = self._is_self_modification_goal(spec.goal)
+                if self._is_duplicate_dispatch(spec.goal, resume_task_id=resume_id):
+                    continue
+                self_mod = self._is_self_modification_goal(spec.goal) or (
+                    parent_task is not None and self._is_self_modification_goal(parent_task.goal)
+                )
+                confirm_goal = (
+                    f"{resume_id} の継続: {spec.goal}"
+                    if parent_task is not None
+                    else spec.goal
+                )
                 if not await self._confirm_subagent_action(
-                    "start", spec.goal, self_modification=self_mod
+                    "start", confirm_goal, self_modification=self_mod
                 ):
                     self._log(f"  [DISPATCH SKIP] 確認が取れないため起動しません: {spec.goal[:60]}")
                     continue
-                task = self.opus_manager.dispatch(spec.goal, model=spec.model, proactive=proactive)
+                task = self.opus_manager.dispatch(
+                    spec.goal,
+                    model=spec.model,
+                    proactive=proactive,
+                    resume_task_id=resume_id,
+                )
                 kind_label = "先回り" if proactive else "依頼"
-                self._log(f"  🚀 [{task.model.upper()} {task.task_id} 起動({kind_label})] {spec.goal}")
+                if task.parent_task_id:
+                    self._log(
+                        f"  🚀 [{task.model.upper()} {task.task_id} 継続起動({kind_label}, <- {task.parent_task_id})] {spec.goal}"
+                    )
+                else:
+                    self._log(f"  🚀 [{task.model.upper()} {task.task_id} 起動({kind_label})] {spec.goal}")
 
     @staticmethod
     def _goal_bigrams(text: str) -> set[str]:
@@ -50,19 +74,28 @@ class SubagentMixin:
         return {norm[i : i + 2] for i in range(len(norm) - 1)} if len(norm) >= 2 else ({norm} if norm else set())
 
     def _task_status_lines(self) -> str:
-        """Running tasks plus recently finished ones, so the main session does not re-dispatch."""
+        """Running tasks plus recently finished ones, so the main session can avoid duplicates or resume them."""
         now = time.monotonic()
         window = float(getattr(self.settings, "recent_tasks_window_sec", 900.0))
         lines: list[str] = []
         for t in list(self.opus_manager.tasks.values()):
+            lineage = f"<-{t.parent_task_id}" if t.parent_task_id else ""
             if t.status == "running":
-                lines.append(f"  {t.task_id} [実行中 {int(now - t.started_at)}秒] {t.goal[:60]} ({t.current_step})")
-            elif t.status in ("completed", "failed") and t.finished_at and now - t.finished_at <= window:
-                state = "報告済み" if t.reported else "結果あり・未報告"
-                lines.append(f"  {t.task_id} [{t.status} {int(now - t.finished_at)}秒前, {state}] {t.goal[:60]}")
+                lines.append(
+                    f"  {t.task_id}{lineage} [実行中 {int(now - t.started_at)}秒] {t.goal[:60]} ({t.current_step})"
+                )
+            elif t.status in ("completed", "failed", "aborted") and t.finished_at and now - t.finished_at <= window:
+                if t.status == "aborted":
+                    state = "中断"
+                else:
+                    state = "報告済み" if t.reported else "結果あり・未報告"
+                resumable = ", 継続可"
+                lines.append(
+                    f"  {t.task_id}{lineage} [{t.status} {int(now - t.finished_at)}秒前, {state}{resumable}] {t.goal[:60]}"
+                )
         return "\n".join(lines) if lines else "なし"
 
-    def _is_duplicate_dispatch(self, goal: str) -> bool:
+    def _is_duplicate_dispatch(self, goal: str, *, resume_task_id: str | None = None) -> bool:
         """True (and log) when a running / finished-but-unreported recent task has a near-identical goal."""
         threshold = float(getattr(self.settings, "dispatch_dedup_threshold", 0.6))
         if threshold <= 0:
@@ -73,6 +106,8 @@ class SubagentMixin:
         if not new_grams:
             return False
         for t in list(self.opus_manager.tasks.values()):
+            if resume_task_id and t.task_id == resume_task_id and t.status != "running":
+                continue
             if t.status == "running":
                 pass
             elif t.status in ("completed", "failed") and not t.reported:
@@ -129,9 +164,10 @@ class SubagentMixin:
             )
         else:
             instruction = "ユーザーへ自然な短い話し言葉(1〜2文)で、<speak>...</speak> の中に完了報告を書いてください。"
+        parent_note = f", 前回 {task.parent_task_id} の継続" if task.parent_task_id else ""
         prompt = (
             f"[TASK_COMPLETED]\n"
-            f"タスクID: {task.task_id} ({kind}, status={task.status})\n"
+            f"タスクID: {task.task_id} ({kind}, status={task.status}{parent_note})\n"
             f"内容: {task.goal}\n"
             f"結果:\n{task.result_text[:1500]}\n\n"
             f"{instruction}"

@@ -339,9 +339,17 @@ class _AcpConnection(_AcpTransport):
         self.tool_calls: dict[str, dict[str, Any]] = {}
         self.guard_violation: str = ""
         self.agent_info: dict[str, Any] = {}
+        self._collecting: bool = False
+        self.resumed: bool = False
 
     # ---- protocol --------------------------------------------------------
-    async def run_turn(self, prompt: str) -> str:
+    async def run_turn(
+        self,
+        prompt: str,
+        *,
+        resume_session_id: str | None = None,
+        resume_prompt: str | None = None,
+    ) -> str:
         self.start_reader()
         t = self.mgr.request_timeout_sec
         init = await self.request(
@@ -355,11 +363,35 @@ class _AcpConnection(_AcpTransport):
             timeout=t,
         )
         self.agent_info = init if isinstance(init, dict) else {}
+        caps = self.agent_info.get("agentCapabilities") or {}
         cwd = str(self.mgr.cwd) if self.mgr.cwd is not None else os.getcwd()
-        res = await self.request("session/new", {"cwd": cwd, "mcpServers": []}, timeout=t)
-        self.session_id = str((res or {}).get("sessionId") or "")
-        if not self.session_id:
-            raise RuntimeError("ACP session/new が sessionId を返しませんでした")
+        res: dict[str, Any] | None = None
+        self.resumed = False
+        if resume_session_id and isinstance(caps, dict) and caps.get("loadSession"):
+            try:
+                # Replayed history notifications during session/load are ignored while _collecting is False.
+                loaded = await self.request(
+                    "session/load",
+                    {"sessionId": resume_session_id, "cwd": cwd, "mcpServers": []},
+                    timeout=t,
+                )
+                self.session_id = resume_session_id
+                res = loaded if isinstance(loaded, dict) else {}
+                self.resumed = True
+                self.mgr._log(
+                    f"[ACP TASK] [{self.task.task_id}] セッションを再開しました: {resume_session_id[:16]}"
+                )
+            except (RuntimeError, TimeoutError, OSError) as exc:
+                self.mgr._log(
+                    f"[ACP TASK] [{self.task.task_id}] セッション再開に失敗したため新規作成します: {exc}"
+                )
+                res = None
+        if res is None:
+            res = await self.request("session/new", {"cwd": cwd, "mcpServers": []}, timeout=t)
+            self.session_id = str((res or {}).get("sessionId") or "")
+            if not self.session_id:
+                raise RuntimeError("ACP session/new が sessionId を返しませんでした")
+        self.task.session_id = self.session_id
 
         model = self.task.model
         if model and model != "acp":
@@ -368,10 +400,18 @@ class _AcpConnection(_AcpTransport):
         self.task.current_step = "thinking..."
         if self.mgr.on_update:
             await self.mgr.on_update(self.task)
-        result = await self.request(
-            "session/prompt",
-            {"sessionId": self.session_id, "prompt": [{"type": "text", "text": prompt}]},
-        )
+        effective_prompt = resume_prompt if (self.resumed and resume_prompt) else prompt
+        self.chunks.clear()
+        self.tool_calls.clear()
+        self.approved_calls.clear()
+        self._collecting = True
+        try:
+            result = await self.request(
+                "session/prompt",
+                {"sessionId": self.session_id, "prompt": [{"type": "text", "text": effective_prompt}]},
+            )
+        finally:
+            self._collecting = False
         res_dict = result if isinstance(result, dict) else {}
         stop = str(res_dict.get("stopReason") or "")
         if res_dict.get("isError") or res_dict.get("error"):
@@ -403,7 +443,7 @@ class _AcpConnection(_AcpTransport):
             self.proc.kill()
 
     async def _handle_notification(self, msg: dict[str, Any]) -> None:
-        if msg.get("method") != "session/update":
+        if not self._collecting or msg.get("method") != "session/update":
             return
         params = msg.get("params") or {}
         upd = params.get("update") or {}

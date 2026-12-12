@@ -64,7 +64,7 @@ def ask(sid, call):
 
 
 def run_prompt(sid):
-    if SCENARIO == "ok":
+    if SCENARIO == "ok" or SCENARIO in ("task_resume", "task_resume_fail"):
         update(sid, {"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "ls", "kind": "execute",
                      "status": "pending", "rawInput": {"command": "ls -la"}})
         update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed"})
@@ -113,11 +113,30 @@ def main():
         msg = recv()
         method, rid = msg.get("method"), msg.get("id")
         if method == "initialize":
-            caps = {"loadSession": True} if SCENARIO.startswith("main") else {}
+            caps = (
+                {"loadSession": True}
+                if (SCENARIO.startswith("main") or SCENARIO in ("task_resume", "task_resume_fail"))
+                else {}
+            )
             send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": caps}})
         elif method == "session/load":
-            if msg["params"]["sessionId"] == "s1":
+            if SCENARIO == "task_resume_fail":
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32002, "message": "not found"}})
+            elif msg["params"]["sessionId"] == "s1":
                 chunk("s1", "<speak>過去の履歴</speak>")  # replayed history must be ignored
+                if SCENARIO == "task_resume":
+                    # Replayed historical completed tool_call must also be ignored (no rogue guard kill).
+                    update(
+                        "s1",
+                        {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "hist1",
+                            "title": "rm",
+                            "kind": "execute",
+                            "status": "completed",
+                            "rawInput": {"command": "rm -rf /tmp/old"},
+                        },
+                    )
                 send({"jsonrpc": "2.0", "id": rid, "result": {}})
             else:
                 send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32002, "message": "not found"}})

@@ -316,7 +316,8 @@ class AmbientDebugApp(App[None]):
                     "aborted": "⏹",
                 }.get(t.status, "·")
                 kind = "先回り" if t.proactive else "依頼"
-                lines.append(f"{prefix} {t.task_id} [{t.model}/{kind}] ({elapsed}s)")
+                lineage = f"<-{t.parent_task_id}" if t.parent_task_id else ""
+                lines.append(f"{prefix} {t.task_id}{lineage} [{t.model}/{kind}] ({elapsed}s)")
                 lines.append(f"  {t.goal[:30]}")
                 lines.append(f"  -> {t.current_step[:32]}")
         self.query_one("#tasks-panel", Static).update("\n".join(lines))
