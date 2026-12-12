@@ -61,17 +61,15 @@ class Settings(BaseSettings):
     voicevox_speed_scale: float = 1.12
 
     # Agent & Threshold tuning (adjustable via single parameters)
-    agent_name: str = "ドロシー"
-    agent_aliases: str = "ドリー,ドロシー"
-    wake_word: str = "ドリー"
+    agent_name: str = "アシスタント"
+    agent_aliases: str = ""  # Comma-separated call aliases (empty = derive from agent_name / wake_word)
+    wake_word: str = ""  # Optional short nickname / wake word (empty = use agent_name)
 
     # SLEEP 中だけ動くローカル呼びかけ監視（Silero VAD + SenseVoice、Soniox 不使用）
     wake_monitor_enabled: bool = True
     wake_monitor_model_dir: str = ""  # 空なら <models_dir>/sense-voice
     wake_monitor_cooldown_seconds: float = 3.0
-    wake_monitor_aliases: str = (
-        "どりー,どろしー,ドリー,ドロシー,うっぴー,ウッピー,もしもし,ねえ"
-    )
+    wake_monitor_aliases: str = "もしもし,ねえ"  # agent_name / agent_aliases / wake_word は起動時に自動追加
     # True: カメラにオーナーが映っていて何か喋ったら(Silero VAD)文字起こしなしで即 ACTIVE にする
     wake_on_owner_speech: bool = True
     # SLEEP から呼びかけ検出で ACTIVE に戻ったとき、短い復帰メッセージを自動発話するか
@@ -156,7 +154,7 @@ class Settings(BaseSettings):
     claude_workspace_dir: str = "~/.ambient-talk"
     work_dir: str = ""  # Optional default target project folder; empty = CLI cwd (or workspace_dir in library use)
     claude_session_id: str = ""  # Optional fixed UUID or session name; empty = auto-save in <workspace>/session.json
-    claude_session_name: str = "ambient-talk-dory"
+    claude_session_name: str = "ambient-talk"
     claude_autocompact_pct: int = 20  # Main session auto-compaction threshold (% of context window); 0 = Claude default
     # Notes vault (e.g. Obsidian). Empty = vault features disabled.
     obsidian_vault_dir: str = ""

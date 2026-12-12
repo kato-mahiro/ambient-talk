@@ -95,8 +95,8 @@ def render_workspace_claude_md(
     project_root: Path,
     obsidian_vault_dir: Path | None,
     cli_bin: str,
-    agent_name: str = "ドロシー",
-    wake_word: str = "ドリー",
+    agent_name: str = "アシスタント",
+    wake_word: str = "",
 ) -> str:
     """Generate the initial CLAUDE.md loaded automatically by Claude sessions in this workspace."""
     vault_section = (
@@ -105,17 +105,20 @@ def render_workspace_claude_md(
         if obsidian_vault_dir
         else ""
     )
-    return f"""# {agent_name}（{wake_word}）アンビエント音声対話ワークスペース
+    title_suffix = f"（{wake_word}）" if wake_word.strip() else ""
+    nick_note = f"（愛称：{wake_word}）" if wake_word.strip() else ""
+    name_line = f"{agent_name} / {wake_word}" if wake_word.strip() else agent_name
+    return f"""# {agent_name}{title_suffix} アンビエント音声対話ワークスペース
 
-このフォルダ（`{workspace_dir}`）は、常時稼働アンビエント音声対話エージェント **「{agent_name}」（愛称：{wake_word}）** 専用の Claude 起動ワークスペースです。
+このフォルダ（`{workspace_dir}`）は、常時稼働アンビエント音声対話エージェント **「{agent_name}」{nick_note}** 専用の起動ワークスペースです。
 ここに書かれた環境知識・ルールは、常駐メインセッションおよびバックグラウンドの裏エージェントの起動時に常に参照されます。
 
 ---
 
 ## 1. ペルソナ・応答スタイル
-- **名前 / 愛称**：{agent_name} / {wake_word}（一人称は「私（わたし）」）
-- **音声出力**：ElevenLabs Flash v2.5（日本語女性ボイス `morioki`）で読点「、」・句点「。」単位のストリーミング読み上げを行う。
-- **話し方**：自然な日本語の話し言葉（通常の漢字かな混じり）で **1〜2 文** に簡潔にまとめる。マークダウン記号・箇条書き・URL・生コードは読み上げテキストに含めない。
+- **名前**：{name_line}
+- **応答方針ファイル**：話し方や反応の仕方は `{workspace_dir / "response.md"}`（またはプロジェクト内の `.ambient-talk/response.md`）で調整できる。
+- **話し方（既定）**：自然な日本語の話し言葉（通常の漢字かな混じり）で **1〜2 文** に簡潔にまとめる。マークダウン記号・箇条書き・URL・生コードは読み上げテキストに含めない。
 - **オーナーへの姿勢**：オーナー（PC 利用者本人）の質問や作業依頼には素直に従う。「他人が聞いているかもしれないから答えない」といった過剰な拒否はしない。
 
 ---
@@ -158,7 +161,7 @@ def render_workspace_claude_md(
 ---
 
 ## 5. オーナー固有のメモ・追加ルール
-（ここに好きなルール・呼び方・よく使うプロジェクト・好みなどを自由に書き足せます。ドリーへ声で追記を頼むこともできます。）
+（ここに好きなルール・呼び方・よく使うプロジェクト・好みなどを自由に書き足せます。声で追記を頼むこともできます。）
 """
 
 
@@ -167,8 +170,8 @@ def ensure_claude_workspace(
     *,
     project_root: Path | None = None,
     obsidian_vault_dir: str | Path | None = None,
-    agent_name: str = "ドロシー",
-    wake_word: str = "ドリー",
+    agent_name: str = "アシスタント",
+    wake_word: str = "",
     overwrite_claude_md: bool = False,
 ) -> Path:
     """Ensure the dedicated Claude workspace folder and its CLAUDE.md exist."""

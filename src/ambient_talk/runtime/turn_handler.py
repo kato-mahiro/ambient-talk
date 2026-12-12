@@ -7,6 +7,7 @@ import time
 from typing import Any
 
 from ..agents.decision import ActionKind, decide_action
+from ..agents.instructions import collect_agent_call_names
 from ..agents.jev import JevScores
 from ..agents.permissions import parse_voice_approval
 from ..reading import to_hiragana_reading
@@ -205,6 +206,7 @@ class TurnHandlerMixin:
             facts: dict[str, Any] = {
                 "context": {
                     "agent_name": self.settings.agent_name,
+                    "agent_aliases": collect_agent_call_names(self.settings),
                     "location": "unknown",
                     "seconds_since_last_ai_reply": sec_since_ai,
                 },
@@ -384,13 +386,19 @@ class TurnHandlerMixin:
         # not right after AI spoke, and no wake/callout keywords -> skip Claude (saves quota on TV).
         # NOTE: looking_at_cam/mouth_moving are unreliable when the owner talks while facing away,
         # so a clearly directed utterance or a recent exchange with this speaker always goes to Claude.
-        callout_hints = (
-            "ドリー", "ドロシー", "どりー", "どろしー", "もしもし",
+        generic_callouts = (
+            "もしもし",
             "聞こえ", "きこえ", "聞いて", "きいて", "ねえ", "ねぇ",
             "どう思", "どうおもう", "教えて", "おしえて", "ちょっとまっ",
-            "ドットラボ", "どっとらぼ",
             "おはよう", "こんにちは", "こんばんは", "起きてる", "起きてます",
         )
+        dynamic_names: list[str] = []
+        for name in collect_agent_call_names(self.settings):
+            dynamic_names.append(name)
+            kana_name = to_hiragana_reading(name)
+            if kana_name and kana_name != name:
+                dynamic_names.append(kana_name)
+        callout_hints = (*dynamic_names, *generic_callouts)
         has_callout = any(h in combined_raw or h in combined_kana for h in callout_hints)
         # 口元は参考情報。必須にしない（2026-12-08）
         anyone_mouth_moving = any(bool(f.get("mouth_moving")) for f in faces)
@@ -548,7 +556,7 @@ class TurnHandlerMixin:
                 stopped_old_tts = True
             self.echo_guard.record_ai_speech(seg)
             self._log(f"  🤖 <speak> {seg}")
-            self._emit_chat("ai", "ドロシー", seg)
+            self._emit_chat("ai", self.settings.agent_name, seg)
             await self.tts.enqueue(seg)
 
         if (
@@ -794,7 +802,7 @@ class TurnHandlerMixin:
                 return
             self.echo_guard.record_ai_speech(seg)
             self._log(f"  🤖 <speak> {seg}")
-            self._emit_chat("ai", "ドロシー", seg)
+            self._emit_chat("ai", self.settings.agent_name, seg)
             await self.tts.enqueue(seg)
 
         try:

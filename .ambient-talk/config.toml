@@ -1,0 +1,10 @@
+# Project-local ambient-talk configuration for developing ambient-talk itself.
+# Precedence: CLI flags > this file > .env / env vars > defaults
+
+# Verification commands shown to background agents working in this repository
+test_command = "uv run pytest -q"
+lint_command = "uv run ruff check ."
+
+[settings]
+# Ask the owner before running a self-modification background task
+subagent_confirm_on_self_modify = true

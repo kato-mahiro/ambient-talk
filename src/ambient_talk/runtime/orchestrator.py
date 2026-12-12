@@ -17,10 +17,17 @@ from ..agents.acp_transport import AcpUnsafeConfigError
 from ..agents.claude_session import ClaudeMainSession
 from ..agents.claude_tasks import OpusTaskManager
 from ..agents.decision import ActionKind
+from ..agents.instructions import (
+    ProjectConfig,
+    ResponseStyle,
+    compose_main_system_prompt,
+    compose_subagent_extra_instructions,
+    resolve_layered_settings,
+)
 from ..agents.jev import JevClient, JevScores
 from ..agents.permissions import PermissionRequest
 from ..agents.presets import format_agent_label
-from ..agents.protocol import DIRECT_SYSTEM_PROMPT, MAIN_SYSTEM_PROMPT, BackgroundTask
+from ..agents.protocol import BackgroundTask
 from ..agents.workspace import (
     detect_cli_executable,
     detect_project_root,
@@ -61,6 +68,7 @@ class StatusSnapshot:
     sub_agent_label: str = ""
     work_dir: str = ""
     work_dir_name: str = ""
+    response_style_source: str = ""
     active_remaining_sec: int = 600
     soniox_connected: bool = False
     camera_connected: bool = False
@@ -97,6 +105,8 @@ class AmbientOrchestrator(
         use_jev: bool | None = None,
         workspace_dir: str | Path | None = None,
         work_dir: str | Path | None = None,
+        response_style: ResponseStyle | None = None,
+        project_config: ProjectConfig | None = None,
         claude_session_id: str | None = None,
         reset_session: bool = False,
         mic_device: int | None = None,
@@ -125,6 +135,35 @@ class AmbientOrchestrator(
 
         project_root = detect_project_root()
         self._project_root = project_root
+        self.workspace_dir = ensure_claude_workspace(
+            workspace_dir if workspace_dir is not None else settings.claude_workspace_dir,
+            project_root=project_root,
+            obsidian_vault_dir=settings.obsidian_vault_dir,
+            agent_name=settings.agent_name,
+            wake_word=settings.wake_word,
+        )
+        raw_work_dir = work_dir if work_dir is not None else (settings.work_dir.strip() or None)
+        self.work_dir: Path = resolve_work_dir(raw_work_dir, fallback=self.workspace_dir)
+        self.state_dir: Path = ensure_project_state_dir(self.workspace_dir, self.work_dir)
+        self.work_dir_name: str = self.work_dir.name or str(self.work_dir)
+
+        if response_style is not None and project_config is not None:
+            eff_settings = settings
+            self.response_style = response_style
+            self.project_config = project_config
+        else:
+            eff_settings, self.response_style, self.project_config = resolve_layered_settings(
+                settings,
+                workspace_dir=self.workspace_dir,
+                work_dir=self.work_dir,
+            )
+        settings = eff_settings
+        self.settings = settings
+        self.use_jev = settings.use_jev if use_jev is None else use_jev
+        self.address_threshold = settings.address_threshold
+        self.proactive_threshold = settings.proactive_threshold
+        self.asd_threshold = settings.asd_threshold
+
         self._models_dir = resolve_app_path(settings.models_dir, project_root=project_root)
         self._data_dir = resolve_app_path(settings.data_dir, project_root=project_root)
 
@@ -170,27 +209,19 @@ class AmbientOrchestrator(
             track_progress=bool(getattr(settings, "tts_progress_tracking_enabled", True)),
         )
         self.jev = JevClient(settings.ai_gateway_api_key, settings.jev_endpoint, settings.jev_model)
-        self.workspace_dir = ensure_claude_workspace(
-            workspace_dir if workspace_dir is not None else settings.claude_workspace_dir,
-            project_root=project_root,
-            obsidian_vault_dir=settings.obsidian_vault_dir,
-            agent_name=settings.agent_name,
-            wake_word=settings.wake_word,
-        )
-        raw_work_dir = work_dir if work_dir is not None else (settings.work_dir.strip() or None)
-        self.work_dir: Path = resolve_work_dir(raw_work_dir, fallback=self.workspace_dir)
-        self.state_dir: Path = ensure_project_state_dir(self.workspace_dir, self.work_dir)
-        self.work_dir_name: str = self.work_dir.name or str(self.work_dir)
 
         eff_session = (claude_session_id if claude_session_id is not None else settings.claude_session_id).strip() or None
-        base_prompt = MAIN_SYSTEM_PROMPT if self.use_jev else DIRECT_SYSTEM_PROMPT
-        work_dir_note = (
-            "\n【現在の作業フォルダ】\n"
-            f"- 作業対象ディレクトリ: {self.work_dir}\n"
-            f"- ドロシー状態・共通メモワークスペース: {self.workspace_dir}\n"
-            "※コードの確認・調査・編集・コマンド実行は原則としてこの作業対象ディレクトリを基準に行ってください。\n"
+        main_prompt = compose_main_system_prompt(
+            settings=settings,
+            use_jev=self.use_jev,
+            workspace_dir=self.workspace_dir,
+            work_dir=self.work_dir,
+            response_style=self.response_style,
+            project=self.project_config,
         )
-        main_prompt = base_prompt + work_dir_note
+        subagent_extra = compose_subagent_extra_instructions(
+            project=self.project_config,
+        )
         self._main_notice = ""
         main: ClaudeMainSession | AcpMainSession | None = None
         self.main_model_label = settings.claude_main_model
@@ -257,6 +288,7 @@ class AmbientOrchestrator(
             "add_dirs": add_dirs,
             "obsidian_vault_dir": settings.obsidian_vault_dir,
             "cli_bin": detect_cli_executable(project_root),
+            "extra_instructions": subagent_extra,
             "permission_timeout_sec": settings.permission_timeout_sec,
             "on_update": self._on_task_update,
             "on_complete": self._on_task_complete,
@@ -416,6 +448,7 @@ class AmbientOrchestrator(
             sub_agent_label=self.sub_agent_label,
             work_dir=str(self.work_dir),
             work_dir_name=self.work_dir_name,
+            response_style_source=self.response_style.source,
             active_remaining_sec=rem if self.mode == "ACTIVE" else 0,
             soniox_connected=self.soniox_connected,
             camera_connected=self.camera is not None,
@@ -440,6 +473,11 @@ class AmbientOrchestrator(
         self._log(f"[SYS] Ambient Talk v{__version__} 起動中...")
         self._log(f"[CFG] エージェント: main={self.main_agent_label} / sub={self.sub_agent_label}")
         self._log(f"[CFG] 作業フォルダ: {self.work_dir} (state={self.state_dir})")
+        resp_scope = "プロジェクト固有" if self.response_style.is_project_override else "デフォルト"
+        proj_sources = ", ".join(self.project_config.sources) if self.project_config.sources else "なし"
+        self._log(
+            f"[CFG] 応答方針: {resp_scope} ({self.response_style.source}) / プロジェクト設定: {proj_sources}"
+        )
         self._emit_chat("system", "SYS", f"Ambient Talk v{__version__} 起動 ({self.main_agent_label} / {self.sub_agent_label} @ {self.work_dir_name})")
 
         # 1. MySQL 8 (graceful offline fallback)

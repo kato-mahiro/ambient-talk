@@ -26,7 +26,7 @@ from ..perception.models import ensure_sense_voice_model
 logger = logging.getLogger(__name__)
 
 TARGET_SAMPLE_RATE = 16000
-_DEFAULT_ALIASES = "どりー,どろしー,ドリー,ドロシー,うっぴー,ウッピー,もしもし,ねえ"
+_DEFAULT_ALIASES = "もしもし,ねえ"
 
 
 def _normalize_text(text: str) -> str:
@@ -368,7 +368,4 @@ class WakeMonitor:
         for alias, variant in self._variants:
             if variant and variant in normalized:
                 return alias
-        for fallback in ("不理", "dolly", "dorothy"):
-            if fallback in normalized:
-                return fallback
         return None

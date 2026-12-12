@@ -27,7 +27,7 @@ BASE_QUESTIONS: dict[str, dict[str, Any]] = {
         "type": "choice",
         "instructions": (
             "最新発話(current_utterance)の性質を、自然な会話の流れ・履歴・カメラ情報から次の3つのうち1つに分類してください。"
-            "常駐AIアシスタントの名前は「ドロシー」（愛称：「ドリー」）である。"
+            "常駐AIアシスタントの名前・呼びかけ名は `context.agent_name`（および `context.agent_aliases`）を参照すること。"
             "履歴は2つに分かれている: "
             "`ai_dialogue_history` はこれまでAIと直接対話してきた履歴、"
             "`ambient_background_log` はAIが反応していない周囲の雑談・独り言・テレビ音声などの背景ログである。"
@@ -35,7 +35,7 @@ BASE_QUESTIONS: dict[str, dict[str, Any]] = {
             "ルール1(対話継続): `ai_dialogue_history` の直後の流れに対する返答・追加質問・ツッコミ・感想・確認(例:「できてるんだよね」「返事できるかなと思って」「そうそうそう」等)で、"
             "context.seconds_since_last_ai_reply が20秒以内で、映っている人物の looking_at_cam=true かつ mouth_moving=true なら `to_ai`。"
             "ルール2(明確な呼びかけ・質問): 周囲が静かな1人状態や背景音中でも、"
-            "「ドリー」「ドロシー」「おーい」「もしもし」「聞こえる？」「ね、聞いてた？」「お前はどう思う？」「〜調べて」などAIへの呼びかけ・質問・依頼なら `to_ai`。"
+            "`context.agent_name` / `context.agent_aliases` の名前や「おーい」「もしもし」「聞こえる？」「ね、聞いてた？」「お前はどう思う？」「〜調べて」などAIへの呼びかけ・質問・依頼なら `to_ai`。"
             "ルール3(独り言・人間同士): オーナーが画面を見て呟いた感想・独り言（「うーん」「どうしよっかな」「めんどくさい」等）や、"
             "人間同士の会話は、PC画面を見て looking_at_cam=true になっていても `to_other_or_self`。"
             "ルール4(テレビ・雑音): `ambient_background_log` と連続するテレビ/動画の解説・CM・無関係な周囲の他人の声、"

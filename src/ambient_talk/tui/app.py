@@ -17,6 +17,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Footer, Input, RichLog, Static
 
+from ..agents.instructions import ProjectConfig, ResponseStyle
 from ..config import Settings
 from ..runtime.orchestrator import AmbientOrchestrator, StatusSnapshot
 
@@ -130,6 +131,8 @@ class AmbientDebugApp(App[None]):
         use_jev: bool | None = None,
         workspace_dir: str | Path | None = None,
         work_dir: str | Path | None = None,
+        response_style: ResponseStyle | None = None,
+        project_config: ProjectConfig | None = None,
         claude_session_id: str | None = None,
         reset_session: bool = False,
         mic_device: int | None = None,
@@ -145,6 +148,8 @@ class AmbientDebugApp(App[None]):
             use_jev=use_jev,
             workspace_dir=workspace_dir,
             work_dir=work_dir,
+            response_style=response_style,
+            project_config=project_config,
             claude_session_id=claude_session_id,
             reset_session=reset_session,
             mic_device=mic_device,

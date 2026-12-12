@@ -6,6 +6,7 @@ import asyncio
 import time
 from pathlib import Path
 
+from ..agents.instructions import collect_agent_call_names
 from ..agents.workspace import resolve_app_path
 from ..stt.elevenlabs import stream_mic_to_elevenlabs
 from ..stt.local_shadow import LocalSttShadow
@@ -161,12 +162,17 @@ class SpeechIoMixin:
                 return self._has_owner_face(faces)
 
             vad_only = bool(getattr(self.settings, "wake_on_owner_speech", True))
+            wake_alias_parts = [
+                *collect_agent_call_names(self.settings),
+                *(a.strip() for a in self.settings.wake_monitor_aliases.split(",") if a.strip()),
+            ]
+            combined_wake_aliases = ",".join(dict.fromkeys(wake_alias_parts))
             self.wake_monitor = WakeMonitor(
                 on_wake=self._on_wake_detected,
                 on_log=lambda m: (self._log(m), self._emit_chat("system", "WAKE", m) if m.startswith("[WAKE STT]") else None),
                 model_dir=Path(model_dir) if model_dir else models_root / "sense-voice",
                 vad_model_path=models_root / "silero_vad.onnx",
-                aliases=self.settings.wake_monitor_aliases,
+                aliases=combined_wake_aliases,
                 cooldown_seconds=self.settings.wake_monitor_cooldown_seconds,
                 device=self.mic_device,
                 vad_only=vad_only,

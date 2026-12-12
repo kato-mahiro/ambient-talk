@@ -123,7 +123,7 @@ class SubagentMixin:
         kind = "先回り裏調査" if task.proactive else "裏タスク"
         if approved:
             instruction = (
-                "ドロシーは先に「この話をしていい？」と確認し、ユーザーから了承をもらいました。"
+                f"{self.settings.agent_name}は先に「この話をしていい？」と確認し、ユーザーから了承をもらいました。"
                 "結果の要点を自然な話し言葉(2〜3文)で、<speak>...</speak> の中に話してください。"
                 "「話していい？」の確認は繰り返さないでください。"
             )
@@ -140,7 +140,7 @@ class SubagentMixin:
         async def _on_speak(seg: str) -> None:
             self.echo_guard.record_ai_speech(seg)
             self._log(f"  🤖 <speak> {seg}")
-            self._emit_chat("ai", "ドロシー", seg)
+            self._emit_chat("ai", self.settings.agent_name, seg)
             await self.tts.enqueue(seg)
 
         self._report_in_progress = True

@@ -60,7 +60,6 @@ _SECRET_GLOBS: tuple[str, ...] = (
     "*/.ssh/*",
     "*/.gnupg/*",
     "*/.claude/*",
-    "*/.config/dorothy/*",
 )
 
 

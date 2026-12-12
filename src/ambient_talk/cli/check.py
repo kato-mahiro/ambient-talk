@@ -8,6 +8,7 @@ from pathlib import Path
 import aiomysql
 
 from ..agents.claude_session import run_claude_probe
+from ..agents.instructions import ProjectConfig, ResponseStyle
 from ..agents.jev import JevClient
 from ..agents.presets import (
     AgentSelectionError,
@@ -29,10 +30,18 @@ async def _check_all(
     *,
     skip_claude: bool = False,
     work_dir: Path | None = None,
+    response_style: ResponseStyle | None = None,
+    project_config: ProjectConfig | None = None,
 ) -> None:
     print("=== Ambient Talk Environment & Connectivity Check ===\n")
     if work_dir is not None:
         print(f"[INFO] Target directory: {work_dir}")
+    if response_style is not None:
+        scope = "project override" if response_style.is_project_override else "default"
+        print(f"[INFO] Response style ({scope}): {response_style.source}")
+    if project_config is not None:
+        sources = ", ".join(project_config.sources) if project_config.sources else "none"
+        print(f"[INFO] Project policy/config: {sources}")
 
     # 1. Reading converter (local SudachiPy -> full hiragana pair)
     sample = "人気のない市場で大きい自信が来たら"

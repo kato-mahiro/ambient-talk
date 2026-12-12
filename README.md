@@ -169,6 +169,7 @@ uv run ambient-talk run --face     # 会話用の表情画面（大きな目の�
 - `--agent claude|opencode|acp` … メイン・裏のエージェントを一括指定（`--main-agent` / `--sub-agent` で個別指定も可）
 - `--model MODEL` / `--sub-model MODEL` … メイン窓口 / 裏タスクのモデルを起動時に上書き
 - `-C DIR` / `--dir DIR`（`--project DIR`）… 作業対象フォルダを指定（省略時は起動時のカレントディレクトリ）。セッション状態は `~/.ambient-talk/projects/...` へ外部保存され、対象リポジトリを汚しません
+- 応答方針（喋り方）とプロジェクト方針の分離：デフォルトの喋り方は `~/.ambient-talk/response.md`（プロジェクト固有 `.ambient-talk/response.md` があれば上書き）。プロジェクト固有の作業方針・設定は `.ambient-talk/project.md` と `.ambient-talk/config.toml` に分離して管理できます
 - `--no-camera` / `--no-mic` … カメラ・マイクを使わない
 - `--camera N` / `--device N` … カメラ番号 / 音声入力デバイス番号（`stt-test --list-devices` で確認）
 - `--use-jev` / `--no-jev` … Jev 事前フィルタの切替

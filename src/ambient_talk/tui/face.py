@@ -272,8 +272,9 @@ class AmbientFaceApp(AmbientDebugApp):
         )
         dir_lbl = st.work_dir_name or getattr(self.orchestrator, "work_dir_name", "")
         dir_part = f"   DIR:{escape(dir_lbl)}" if dir_lbl else ""
+        agent_title = self.orchestrator.settings.agent_name.strip() or "ambient-talk"
         self.query_one("#face-status", Static).update(
-            f"ドロシー v{__version__}  {mode}   {conns}   STT:{stt_prov}   {escape(agent_info)}{dir_part}"
+            f"{escape(agent_title)} v{__version__}  {mode}   {conns}   STT:{stt_prov}   {escape(agent_info)}{dir_part}"
         )
 
     def _render_live_stt(self, state: FaceState) -> None:
@@ -290,7 +291,13 @@ class AmbientFaceApp(AmbientDebugApp):
             color = speaker_color(m.role, m.speaker)
             hhmm = time.strftime("%H:%M", time.localtime(m.ts))
             if m.role == "ai":
-                badge = f"[bold #0b0e14 on {color}] ドリー [/]"
+                ai_label = (
+                    self.orchestrator.settings.wake_word.strip()
+                    or self.orchestrator.settings.agent_name.strip()
+                    or m.speaker
+                    or "AI"
+                )
+                badge = f"[bold #0b0e14 on {color}] {escape(ai_label)} [/]"
                 text = f"[{color}]{escape(m.text)}[/]"
             else:
                 label = "手入力" if m.speaker == "MANUAL" else m.speaker

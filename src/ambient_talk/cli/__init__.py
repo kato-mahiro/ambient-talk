@@ -16,6 +16,12 @@ import argparse
 import asyncio
 from pathlib import Path
 
+from ..agents.instructions import (
+    ProjectConfig,
+    ProjectConfigError,
+    ResponseStyle,
+    resolve_layered_settings,
+)
 from ..agents.presets import (
     AgentSelectionError,
     apply_agent_cli_overrides,
@@ -96,7 +102,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--session", type=str, default=None, help="Fixed Claude session UUID or display name to resume")
     run_p.add_argument("--new-session", action="store_true", help="Reset saved persistent Claude session and start a new one")
     run_p.add_argument("--face", action="store_true", help="Conversation face view (big animated eyes + chat transcript) instead of the debug TUI")
-    run_p.add_argument("--workspace", type=str, default=None, help="Dorothy state/memory home folder (default: ~/.ambient-talk)")
+    run_p.add_argument("--workspace", type=str, default=None, help="State/memory home folder (default: ~/.ambient-talk)")
 
     check_p = sub.add_parser("check", help="Run environment and API connectivity checks")
     _add_agent_args(check_p)
@@ -139,7 +145,7 @@ def build_parser() -> argparse.ArgumentParser:
     db_search_p.add_argument("--limit", type=int, default=15, help="Max rows to return (default: 15)")
 
     tts_p = sub.add_parser("tts-test", help="Benchmark and listen to TTS (Vercel AI Gateway ElevenLabs Flash / Supertonic / Kokoro)")
-    tts_p.add_argument("text", nargs="?", default="はーい、ドリーだよ！子どもの教育にAIを使うのは、すごくいいテーマだね。", help="Japanese text to speak")
+    tts_p.add_argument("text", nargs="?", default="こんにちは、音声テストです。自然な速さと音量で聞こえていますか？", help="Japanese text to speak")
     tts_p.add_argument("--backend", choices=("gateway", "supertonic", "kokoro"), default=None, help="TTS backend (default: gateway)")
     tts_p.add_argument("--voice", type=str, default=None, help="Voice preset (yui, morioki, otani, chris, brian, alice, jessica, rachel) or raw ID")
     tts_p.add_argument("--compare", action="store_true", help="Play all gateway voice presets back-to-back")
@@ -182,6 +188,32 @@ def resolve_cli_work_dir(
     return resolve_work_dir(raw, fallback=default_cwd)
 
 
+def resolve_cli_runtime(
+    settings: Settings,
+    args: argparse.Namespace,
+    *,
+    cwd: Path | None = None,
+    validate_executables: bool = False,
+) -> tuple[Settings, Path, Path, ResponseStyle, ProjectConfig]:
+    """Resolve work_dir, workspace_dir, response style, project config, and merged Settings."""
+    work_dir = resolve_cli_work_dir(settings, args, cwd=cwd)
+    ws_raw = getattr(args, "workspace", None) or settings.claude_workspace_dir
+    workspace_dir = Path(os.path.abspath(os.path.expanduser(str(ws_raw))))
+    eff_settings, response_style, project_cfg = resolve_layered_settings(
+        settings,
+        workspace_dir=workspace_dir,
+        work_dir=work_dir,
+        cli_agent=getattr(args, "agent", None),
+        cli_main_agent=getattr(args, "main_agent", None),
+        cli_sub_agent=getattr(args, "sub_agent", None),
+        cli_model=getattr(args, "model", None),
+        cli_sub_model=getattr(args, "sub_model", None),
+    )
+    if validate_executables:
+        validate_agent_executables(eff_settings)
+    return eff_settings, workspace_dir, work_dir, response_style, project_cfg
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -189,9 +221,10 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.command == "run":
         try:
-            settings = resolve_cli_settings(settings, args, validate_executables=True)
-            resolved_work_dir = resolve_cli_work_dir(settings, args)
-        except (AgentSelectionError, WorkDirError) as exc:
+            settings, workspace_dir, resolved_work_dir, response_style, project_cfg = (
+                resolve_cli_runtime(settings, args, validate_executables=True)
+            )
+        except (AgentSelectionError, WorkDirError, ProjectConfigError) as exc:
             print(f"エラー: {exc}", file=sys.stderr)
             raise SystemExit(2) from None
         use_jev_override: bool | None = True if args.use_jev else (False if args.no_jev else None)
@@ -201,8 +234,10 @@ def main(argv: list[str] | None = None) -> None:
             use_camera=not args.no_camera,
             use_mic=not args.no_mic,
             use_jev=use_jev_override,
-            workspace_dir=args.workspace,
+            workspace_dir=workspace_dir,
             work_dir=resolved_work_dir,
+            response_style=response_style,
+            project_config=project_cfg,
             claude_session_id=args.session,
             reset_session=args.new_session,
             mic_device=args.device,
@@ -268,9 +303,10 @@ def main(argv: list[str] | None = None) -> None:
         )
     else:
         try:
-            settings = resolve_cli_settings(settings, args, validate_executables=False)
-            resolved_work_dir = resolve_cli_work_dir(settings, args)
-        except (AgentSelectionError, WorkDirError) as exc:
+            settings, _workspace_dir, resolved_work_dir, response_style, project_cfg = (
+                resolve_cli_runtime(settings, args, validate_executables=False)
+            )
+        except (AgentSelectionError, WorkDirError, ProjectConfigError) as exc:
             print(f"エラー: {exc}", file=sys.stderr)
             raise SystemExit(2) from None
         asyncio.run(
@@ -278,5 +314,7 @@ def main(argv: list[str] | None = None) -> None:
                 settings,
                 skip_claude=getattr(args, "skip_claude", False),
                 work_dir=resolved_work_dir,
+                response_style=response_style,
+                project_config=project_cfg,
             )
         )

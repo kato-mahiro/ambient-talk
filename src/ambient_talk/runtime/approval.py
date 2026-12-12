@@ -81,7 +81,7 @@ class ApprovalMixin:
             ack = "了解、実行するね。" if allow else "わかった、やめておくね。"
             self.echo_guard.record_ai_speech(ack)
             self._log(f"  🤖 <speak> {ack}")
-            self._emit_chat("ai", "ドロシー", ack)
+            self._emit_chat("ai", self.settings.agent_name, ack)
             await self.tts.enqueue(ack)
         return True
 
@@ -182,7 +182,7 @@ class ApprovalMixin:
         """Speak a locally generated line (no Claude turn) and record it like a reply."""
         self.echo_guard.record_ai_speech(text)
         self._log(f"  🤖 <speak> {text}")
-        self._emit_chat("ai", "ドロシー", text)
+        self._emit_chat("ai", self.settings.agent_name, text)
         now = time.monotonic()
         self._last_ai_reply_ts = now
         if history:
@@ -331,7 +331,7 @@ class ApprovalMixin:
         outcome = self._reports.defer(now, delay_sec=0.0)
         self._report_offer_note = (
             "【報告の確認について】\n"
-            f"  直前にドロシーは「{cur.text}」と聞いたが、返事は報告への許可ではなかったので報告は保留中。\n"
+            f"  直前に{self.settings.agent_name}は「{cur.text}」と聞いたが、返事は報告への許可ではなかったので報告は保留中。\n"
             "  いまの発話には普通に応じること（報告内容は話さない）。\n"
         )
         self._log(

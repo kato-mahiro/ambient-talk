@@ -122,7 +122,7 @@ class ClaudeMainSession:
         cwd: Path | str | None = None,
         session_id: str | None = None,
         session_store_path: Path | None = None,
-        session_name: str = "ambient-talk-dory",
+        session_name: str = "ambient-talk",
         reset_session: bool = False,
         autocompact_pct: int = 0,
         on_log: Callable[[str], None] | None = None,

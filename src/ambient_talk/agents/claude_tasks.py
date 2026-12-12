@@ -33,6 +33,7 @@ class OpusTaskManager:
         add_dirs: list[str] | None = None,
         obsidian_vault_dir: str = "",
         cli_bin: str | None = None,
+        extra_instructions: str = "",
         permission_timeout_sec: float = 90.0,
         on_update: Callable[[BackgroundTask], Awaitable[None]] | None = None,
         on_complete: Callable[[BackgroundTask], Awaitable[None]] | None = None,
@@ -46,6 +47,7 @@ class OpusTaskManager:
             os.path.abspath(os.path.expanduser(obsidian_vault_dir)) if obsidian_vault_dir.strip() else ""
         )
         self.cli_bin = cli_bin or detect_cli_executable(detect_project_root())
+        self.extra_instructions = extra_instructions.strip()
         self.permission_timeout_sec = permission_timeout_sec
         self.on_update = on_update
         self.on_complete = on_complete
@@ -257,6 +259,8 @@ class OpusTaskManager:
             f"  - 直近の発言ログ取得: {self.cli_bin} db-recent --minutes 10 --limit 30\n"
             f"  - キーワード全文検索: {self.cli_bin} db-search \"検索語\" --limit 15"
         )
+        if self.extra_instructions:
+            guard += f"\n\n{self.extra_instructions}"
         if task.proactive:
             guard += (
                 "\nまた、これは先回りの自律調査・準備タスクです。既存コードや外部サービスを破壊的に変更・送信せず、"
