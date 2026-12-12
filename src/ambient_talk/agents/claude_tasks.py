@@ -241,8 +241,14 @@ class OpusTaskManager:
 
     def _build_guard(self, task: BackgroundTask) -> str:
         """Instruction text appended to every background task (shared with the ACP backend)."""
+        cwd_line = (
+            f"現在の作業対象フォルダは {self.cwd} です。原則としてこのフォルダを基準に調査・編集・コマンド実行を行ってください。\n"
+            if self.cwd is not None
+            else ""
+        )
         guard = (
             "これはバックグラウンドのサブエージェント作業です。完了したら結果を簡潔な日本語の要約（3行以内）で報告してください。\n"
+            + cwd_line
             + (f"オーナーの Obsidian Vault は {self.obsidian_vault_dir} にあります。" if self.obsidian_vault_dir else "")
             + "Obsidian のノートやこの PC 内のファイル読み書き・コマンド実行は自由に実行できます"
             "（削除・sudo・外部送信などの危険操作はホスト側が自動でユーザーへ音声承認を求めます）。\n"

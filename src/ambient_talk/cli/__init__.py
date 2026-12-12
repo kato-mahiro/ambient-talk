@@ -14,6 +14,7 @@ if sys.platform == "linux":
 
 import argparse
 import asyncio
+from pathlib import Path
 
 from ..agents.presets import (
     AgentSelectionError,
@@ -21,6 +22,7 @@ from ..agents.presets import (
     list_agent_presets,
     validate_agent_executables,
 )
+from ..agents.workspace import WorkDirError, resolve_work_dir
 from ..config import Settings, load_settings
 from ..tui.app import AmbientDebugApp
 from ..tui.face import AmbientFaceApp
@@ -67,6 +69,16 @@ def _add_agent_args(parser: argparse.ArgumentParser) -> None:
         metavar="MODEL",
         help="裏サブエージェントのモデルを起動時に上書き",
     )
+    parser.add_argument(
+        "-C",
+        "--dir",
+        "--project",
+        dest="work_dir",
+        type=str,
+        default=None,
+        metavar="DIR",
+        help="作業対象フォルダ（省略時は現在のカレントディレクトリ）",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -84,7 +96,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--session", type=str, default=None, help="Fixed Claude session UUID or display name to resume")
     run_p.add_argument("--new-session", action="store_true", help="Reset saved persistent Claude session and start a new one")
     run_p.add_argument("--face", action="store_true", help="Conversation face view (big animated eyes + chat transcript) instead of the debug TUI")
-    run_p.add_argument("--workspace", type=str, default=None, help="Dedicated Claude workspace folder (default: ~/.ambient-talk)")
+    run_p.add_argument("--workspace", type=str, default=None, help="Dorothy state/memory home folder (default: ~/.ambient-talk)")
 
     check_p = sub.add_parser("check", help="Run environment and API connectivity checks")
     _add_agent_args(check_p)
@@ -158,6 +170,18 @@ def resolve_cli_settings(
     return updated
 
 
+def resolve_cli_work_dir(
+    settings: Settings,
+    args: argparse.Namespace,
+    *,
+    cwd: Path | None = None,
+) -> Path:
+    """Resolve the target working directory from CLI `--dir`, settings.work_dir, or cwd."""
+    raw = getattr(args, "work_dir", None) or (settings.work_dir.strip() or None)
+    default_cwd = (cwd or Path(os.getcwd())).resolve()
+    return resolve_work_dir(raw, fallback=default_cwd)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -166,7 +190,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "run":
         try:
             settings = resolve_cli_settings(settings, args, validate_executables=True)
-        except AgentSelectionError as exc:
+            resolved_work_dir = resolve_cli_work_dir(settings, args)
+        except (AgentSelectionError, WorkDirError) as exc:
             print(f"エラー: {exc}", file=sys.stderr)
             raise SystemExit(2) from None
         use_jev_override: bool | None = True if args.use_jev else (False if args.no_jev else None)
@@ -177,6 +202,7 @@ def main(argv: list[str] | None = None) -> None:
             use_mic=not args.no_mic,
             use_jev=use_jev_override,
             workspace_dir=args.workspace,
+            work_dir=resolved_work_dir,
             claude_session_id=args.session,
             reset_session=args.new_session,
             mic_device=args.device,
@@ -243,7 +269,14 @@ def main(argv: list[str] | None = None) -> None:
     else:
         try:
             settings = resolve_cli_settings(settings, args, validate_executables=False)
-        except AgentSelectionError as exc:
+            resolved_work_dir = resolve_cli_work_dir(settings, args)
+        except (AgentSelectionError, WorkDirError) as exc:
             print(f"エラー: {exc}", file=sys.stderr)
             raise SystemExit(2) from None
-        asyncio.run(_check_all(settings, skip_claude=getattr(args, "skip_claude", False)))
+        asyncio.run(
+            _check_all(
+                settings,
+                skip_claude=getattr(args, "skip_claude", False),
+                work_dir=resolved_work_dir,
+            )
+        )

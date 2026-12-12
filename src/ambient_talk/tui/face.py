@@ -270,8 +270,10 @@ class AmbientFaceApp(AmbientDebugApp):
             if not sub_lbl or sub_lbl == main_lbl
             else f"MAIN:{main_lbl} SUB:{sub_lbl}"
         )
+        dir_lbl = st.work_dir_name or getattr(self.orchestrator, "work_dir_name", "")
+        dir_part = f"   DIR:{escape(dir_lbl)}" if dir_lbl else ""
         self.query_one("#face-status", Static).update(
-            f"ドロシー v{__version__}  {mode}   {conns}   STT:{stt_prov}   {escape(agent_info)}"
+            f"ドロシー v{__version__}  {mode}   {conns}   STT:{stt_prov}   {escape(agent_info)}{dir_part}"
         )
 
     def _render_live_stt(self, state: FaceState) -> None:

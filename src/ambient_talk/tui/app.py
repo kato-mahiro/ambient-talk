@@ -10,6 +10,7 @@ Focuses on clear operational visibility:
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -127,7 +128,8 @@ class AmbientDebugApp(App[None]):
         use_camera: bool = True,
         use_mic: bool = True,
         use_jev: bool | None = None,
-        workspace_dir: str | None = None,
+        workspace_dir: str | Path | None = None,
+        work_dir: str | Path | None = None,
         claude_session_id: str | None = None,
         reset_session: bool = False,
         mic_device: int | None = None,
@@ -142,6 +144,7 @@ class AmbientDebugApp(App[None]):
             use_mic=use_mic,
             use_jev=use_jev,
             workspace_dir=workspace_dir,
+            work_dir=work_dir,
             claude_session_id=claude_session_id,
             reset_session=reset_session,
             mic_device=mic_device,
@@ -254,7 +257,9 @@ class AmbientDebugApp(App[None]):
             ]
         )
         route = f"JEV(addr>={st.address_threshold:.2f})" if st.use_jev else "DIRECT(Claude判定)"
-        bar = f"{mode_str}  |  {activity}  |  {conns}  |  {route}"
+        dir_lbl = st.work_dir_name or getattr(self.orchestrator, "work_dir_name", "")
+        dir_part = f"  |  📁 {dir_lbl}" if dir_lbl else ""
+        bar = f"{mode_str}  |  {activity}  |  {conns}  |  {route}{dir_part}"
         self.query_one("#status-bar", Static).update(bar)
 
     def _render_faces_panel(self, st: StatusSnapshot) -> None:
@@ -283,7 +288,9 @@ class AmbientDebugApp(App[None]):
         sid_short = st.claude_session_id[:12] if st.claude_session_id else "auto"
         main_lbl = st.main_agent_label or self.orchestrator.main_model_label
         sub_lbl = st.sub_agent_label or getattr(self.orchestrator, "sub_agent_label", "")
+        dir_lbl = st.work_dir_name or getattr(self.orchestrator, "work_dir_name", "")
         lines = [
+            f"DIR  ({dir_lbl or '-'})",
             f"MAIN ({main_lbl}): {main_state}",
             f"SUB  ({sub_lbl or '-'})",
             f"SESSION: {sid_short}",

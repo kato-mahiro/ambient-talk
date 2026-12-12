@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -152,6 +154,7 @@ class Settings(BaseSettings):
     claude_main_model: str = "sonnet"
     claude_sub_model: str = "opus"
     claude_workspace_dir: str = "~/.ambient-talk"
+    work_dir: str = ""  # Optional default target project folder; empty = CLI cwd (or workspace_dir in library use)
     claude_session_id: str = ""  # Optional fixed UUID or session name; empty = auto-save in <workspace>/session.json
     claude_session_name: str = "ambient-talk-dory"
     claude_autocompact_pct: int = 20  # Main session auto-compaction threshold (% of context window); 0 = Claude default
@@ -236,4 +239,7 @@ class Settings(BaseSettings):
 
 
 def load_settings() -> Settings:
+    project_env = Path(__file__).resolve().parents[2] / ".env"
+    if project_env.is_file():
+        return Settings(_env_file=project_env)  # type: ignore[call-arg]
     return Settings()

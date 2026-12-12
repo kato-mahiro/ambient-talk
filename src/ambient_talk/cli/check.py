@@ -14,6 +14,7 @@ from ..agents.presets import (
     describe_configured_agents,
     validate_agent_executables,
 )
+from ..agents.workspace import resolve_app_path
 from ..config import Settings
 from ..reading import to_hiragana_reading
 from ..stt.soniox import probe_soniox
@@ -23,8 +24,15 @@ from ..tts.supertonic import SupertonicTtsClient
 from ..tts.voicevox import VoicevoxClient
 
 
-async def _check_all(settings: Settings, *, skip_claude: bool = False) -> None:
+async def _check_all(
+    settings: Settings,
+    *,
+    skip_claude: bool = False,
+    work_dir: Path | None = None,
+) -> None:
     print("=== Ambient Talk Environment & Connectivity Check ===\n")
+    if work_dir is not None:
+        print(f"[INFO] Target directory: {work_dir}")
 
     # 1. Reading converter (local SudachiPy -> full hiragana pair)
     sample = "人気のない市場で大きい自信が来たら"
@@ -103,11 +111,11 @@ async def _check_all(settings: Settings, *, skip_claude: bool = False) -> None:
             ver = await vv.version()
             await vv.close()
         elif backend == "kokoro":
-            kk = KokoroTtsClient(models_dir=Path(settings.models_dir), voice=settings.kokoro_voice)
+            kk = KokoroTtsClient(models_dir=resolve_app_path(settings.models_dir), voice=settings.kokoro_voice)
             ver = await kk.version()
         else:
             st = SupertonicTtsClient(
-                models_dir=Path(settings.models_dir),
+                models_dir=resolve_app_path(settings.models_dir),
                 voice=settings.supertonic_voice,
                 total_steps=settings.supertonic_steps,
             )

@@ -44,13 +44,16 @@ def _encode_claude_project_dir(cwd: Path) -> str:
 def _session_exists_on_disk(session_id: str, *, cwd: Path | None = None) -> bool:
     """Return True if Claude Code already persisted a transcript for `session_id`."""
     projects_dir = Path.home() / ".claude" / "projects"
-    if not projects_dir.exists():
+    try:
+        if not projects_dir.exists():
+            return False
+        if cwd is not None:
+            encoded = _encode_claude_project_dir(cwd)
+            if (projects_dir / encoded / f"{session_id}.jsonl").exists():
+                return True
+        return any(projects_dir.glob(f"*/{session_id}.jsonl"))
+    except OSError:
         return False
-    if cwd is not None:
-        encoded = _encode_claude_project_dir(cwd)
-        if (projects_dir / encoded / f"{session_id}.jsonl").exists():
-            return True
-    return any(projects_dir.glob(f"*/{session_id}.jsonl"))
 
 
 def resolve_persistent_session(

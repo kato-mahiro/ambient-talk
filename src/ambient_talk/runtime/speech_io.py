@@ -6,6 +6,7 @@ import asyncio
 import time
 from pathlib import Path
 
+from ..agents.workspace import resolve_app_path
 from ..stt.elevenlabs import stream_mic_to_elevenlabs
 from ..stt.local_shadow import LocalSttShadow
 from ..stt.soniox import SpeakerSegment, stream_mic_to_soniox
@@ -151,7 +152,7 @@ class SpeechIoMixin:
         if not self.use_mic:
             return
         model_dir = self.settings.wake_monitor_model_dir.strip()
-        models_root = Path(self.settings.models_dir)
+        models_root = resolve_app_path(self.settings.models_dir)
         try:
             def _owner_in_front() -> bool:
                 if self.camera is None:
@@ -280,7 +281,7 @@ class SpeechIoMixin:
             return
         if self.local_stt is None:
             model_dir = self.settings.local_stt_model_dir.strip()
-            models_root = Path(self.settings.models_dir)
+            models_root = resolve_app_path(self.settings.models_dir)
             try:
                 self.local_stt = LocalSttShadow(
                     log_fn=self._log,

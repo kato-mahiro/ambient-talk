@@ -21,7 +21,14 @@ from ..agents.jev import JevClient, JevScores
 from ..agents.permissions import PermissionRequest
 from ..agents.presets import format_agent_label
 from ..agents.protocol import DIRECT_SYSTEM_PROMPT, MAIN_SYSTEM_PROMPT, BackgroundTask
-from ..agents.workspace import detect_cli_executable, detect_project_root, ensure_claude_workspace
+from ..agents.workspace import (
+    detect_cli_executable,
+    detect_project_root,
+    ensure_claude_workspace,
+    ensure_project_state_dir,
+    resolve_app_path,
+    resolve_work_dir,
+)
 from ..config import Settings
 from ..perception.camera_worker import CameraWorker
 from ..storage.mysql_store import MySQLStore
@@ -52,6 +59,8 @@ class StatusSnapshot:
     claude_session_id: str = ""
     main_agent_label: str = ""
     sub_agent_label: str = ""
+    work_dir: str = ""
+    work_dir_name: str = ""
     active_remaining_sec: int = 600
     soniox_connected: bool = False
     camera_connected: bool = False
@@ -87,6 +96,7 @@ class AmbientOrchestrator(
         use_mic: bool = True,
         use_jev: bool | None = None,
         workspace_dir: str | Path | None = None,
+        work_dir: str | Path | None = None,
         claude_session_id: str | None = None,
         reset_session: bool = False,
         mic_device: int | None = None,
@@ -113,6 +123,11 @@ class AmbientOrchestrator(
         self.asd_threshold: float = settings.asd_threshold
         self._last_activity_ts: float = time.monotonic()
 
+        project_root = detect_project_root()
+        self._project_root = project_root
+        self._models_dir = resolve_app_path(settings.models_dir, project_root=project_root)
+        self._data_dir = resolve_app_path(settings.data_dir, project_root=project_root)
+
         self.mysql = MySQLStore(settings)
         self.echo_guard = EchoGuard()
         backend = settings.tts_backend.lower()
@@ -134,14 +149,14 @@ class AmbientOrchestrator(
             self._effective_tts_backend = "voicevox"
         elif backend == "kokoro":
             tts_client = KokoroTtsClient(
-                models_dir=Path(settings.models_dir),
+                models_dir=self._models_dir,
                 voice=settings.kokoro_voice,
                 speed_scale=settings.kokoro_speed_scale,
             )
             self._effective_tts_backend = "kokoro"
         else:
             tts_client = SupertonicTtsClient(
-                models_dir=Path(settings.models_dir),
+                models_dir=self._models_dir,
                 voice=settings.supertonic_voice,
                 speed_scale=settings.supertonic_speed_scale,
                 total_steps=settings.supertonic_steps,
@@ -155,7 +170,6 @@ class AmbientOrchestrator(
             track_progress=bool(getattr(settings, "tts_progress_tracking_enabled", True)),
         )
         self.jev = JevClient(settings.ai_gateway_api_key, settings.jev_endpoint, settings.jev_model)
-        project_root = detect_project_root()
         self.workspace_dir = ensure_claude_workspace(
             workspace_dir if workspace_dir is not None else settings.claude_workspace_dir,
             project_root=project_root,
@@ -163,8 +177,20 @@ class AmbientOrchestrator(
             agent_name=settings.agent_name,
             wake_word=settings.wake_word,
         )
+        raw_work_dir = work_dir if work_dir is not None else (settings.work_dir.strip() or None)
+        self.work_dir: Path = resolve_work_dir(raw_work_dir, fallback=self.workspace_dir)
+        self.state_dir: Path = ensure_project_state_dir(self.workspace_dir, self.work_dir)
+        self.work_dir_name: str = self.work_dir.name or str(self.work_dir)
+
         eff_session = (claude_session_id if claude_session_id is not None else settings.claude_session_id).strip() or None
-        main_prompt = MAIN_SYSTEM_PROMPT if self.use_jev else DIRECT_SYSTEM_PROMPT
+        base_prompt = MAIN_SYSTEM_PROMPT if self.use_jev else DIRECT_SYSTEM_PROMPT
+        work_dir_note = (
+            "\n【現在の作業フォルダ】\n"
+            f"- 作業対象ディレクトリ: {self.work_dir}\n"
+            f"- ドロシー状態・共通メモワークスペース: {self.workspace_dir}\n"
+            "※コードの確認・調査・編集・コマンド実行は原則としてこの作業対象ディレクトリを基準に行ってください。\n"
+        )
+        main_prompt = base_prompt + work_dir_note
         self._main_notice = ""
         main: ClaudeMainSession | AcpMainSession | None = None
         self.main_model_label = settings.claude_main_model
@@ -181,8 +207,8 @@ class AmbientOrchestrator(
                     settings.acp_command,
                     model=acp_main_model,
                     system_prompt=main_prompt,
-                    cwd=self.workspace_dir,
-                    session_store_path=self.workspace_dir / "session-acp.json",
+                    cwd=self.work_dir,
+                    session_store_path=self.state_dir / "session-acp.json",
                     reset_session=reset_session,
                     trust_unverified=settings.acp_trust_unverified_agent,
                     request_timeout_sec=settings.acp_request_timeout_sec,
@@ -207,9 +233,9 @@ class AmbientOrchestrator(
             main = ClaudeMainSession(
                 model=settings.claude_main_model,
                 system_prompt=main_prompt,
-                cwd=self.workspace_dir,
+                cwd=self.work_dir,
                 session_id=eff_session,
-                session_store_path=self.workspace_dir / "session.json",
+                session_store_path=self.state_dir / "session.json",
                 session_name=settings.claude_session_name,
                 reset_session=reset_session,
                 autocompact_pct=settings.claude_autocompact_pct,
@@ -224,9 +250,10 @@ class AmbientOrchestrator(
             self.main_model_label = settings.claude_main_model
         self.claude_main: ClaudeMainSession | AcpMainSession = main
         add_dirs = [d.strip() for d in settings.claude_add_dirs.split(",") if d.strip()]
+        add_dirs.append(str(self.workspace_dir))
         add_dirs.append(str(project_root))
         task_kwargs: dict[str, Any] = {
-            "cwd": self.workspace_dir,
+            "cwd": self.work_dir,
             "add_dirs": add_dirs,
             "obsidian_vault_dir": settings.obsidian_vault_dir,
             "cli_bin": detect_cli_executable(project_root),
@@ -338,7 +365,7 @@ class AmbientOrchestrator(
         self._processor_task: asyncio.Task[None] | None = None
         self._timer_task: asyncio.Task[None] | None = None
         self._stopped = False
-        self._log_file = Path("logs") / "ambient-talk.log"
+        self._log_file = project_root / "logs" / "ambient-talk.log"
         self._log_file.parent.mkdir(parents=True, exist_ok=True)
 
     def _new_session_id(self) -> str:
@@ -387,6 +414,8 @@ class AmbientOrchestrator(
             claude_session_id=self.claude_main.session_id or "",
             main_agent_label=self.main_agent_label,
             sub_agent_label=self.sub_agent_label,
+            work_dir=str(self.work_dir),
+            work_dir_name=self.work_dir_name,
             active_remaining_sec=rem if self.mode == "ACTIVE" else 0,
             soniox_connected=self.soniox_connected,
             camera_connected=self.camera is not None,
@@ -410,7 +439,8 @@ class AmbientOrchestrator(
         from .. import __version__
         self._log(f"[SYS] Ambient Talk v{__version__} 起動中...")
         self._log(f"[CFG] エージェント: main={self.main_agent_label} / sub={self.sub_agent_label}")
-        self._emit_chat("system", "SYS", f"Ambient Talk v{__version__} 起動 ({self.main_agent_label} / {self.sub_agent_label})")
+        self._log(f"[CFG] 作業フォルダ: {self.work_dir} (state={self.state_dir})")
+        self._emit_chat("system", "SYS", f"Ambient Talk v{__version__} 起動 ({self.main_agent_label} / {self.sub_agent_label} @ {self.work_dir_name})")
 
         # 1. MySQL 8 (graceful offline fallback)
         if await self.mysql.connect():
@@ -445,7 +475,7 @@ class AmbientOrchestrator(
             route_mode = "Jev -> Claude" if self.use_jev else "Direct Claude (Jev OFF)"
             sid_short = (self.claude_main.session_id or "auto")[:12]
             self._log(
-                f"[OK ] メイン窓口常駐起動済み (agent={self.main_agent_label}, sub={self.sub_agent_label}, {route_mode}, cwd={self.workspace_dir}, session={sid_short})"
+                f"[OK ] メイン窓口常駐起動済み (agent={self.main_agent_label}, sub={self.sub_agent_label}, {route_mode}, cwd={self.work_dir}, session={sid_short})"
             )
         except Exception as exc:
             self._log(f"[WARN] Claude 常駐事前起動スキップ: {exc}")
@@ -456,8 +486,8 @@ class AmbientOrchestrator(
                 self.camera = CameraWorker(
                     camera_index=self.camera_index,
                     fps=self.settings.camera_fps,
-                    data_dir=Path(self.settings.data_dir),
-                    models_dir=Path(self.settings.models_dir),
+                    data_dir=self._data_dir,
+                    models_dir=self._models_dir,
                     match_threshold=self.settings.face_match_threshold,
                     asd_threshold=self.asd_threshold,
                     asd_hold_sec=self.settings.asd_hold_sec,
