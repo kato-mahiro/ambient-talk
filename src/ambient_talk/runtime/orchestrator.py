@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
 import uuid
 from collections import deque
@@ -40,6 +41,11 @@ from ..config import Settings
 from ..perception.camera_worker import CameraWorker
 from ..storage.mysql_store import MySQLStore
 from ..stt.local_shadow import LocalSttShadow
+from ..stt.macos_aec import (
+    MacosAecDuplex,
+    MacosAecUnavailableError,
+    detect_platform_aec_summary,
+)
 from ..stt.wake_monitor import WakeMonitor
 from ..tts.echo_guard import EchoGuard
 from ..tts.gateway import GatewayTtsClient
@@ -70,6 +76,7 @@ class StatusSnapshot:
     work_dir: str = ""
     work_dir_name: str = ""
     response_style_source: str = ""
+    aec_backend: str = ""
     active_remaining_sec: int = 600
     soniox_connected: bool = False
     camera_connected: bool = False
@@ -393,6 +400,9 @@ class AmbientOrchestrator(
         self._wake_warm_task: asyncio.Task[bool] | None = None
         # Shadow local STT that runs alongside Soniox in ACTIVE and only logs its text.
         self.local_stt: LocalSttShadow | None = None
+        # macOS native CoreAudio VoiceProcessingIO full-duplex AEC (darwin only; untouched on Linux).
+        self.macos_aec: MacosAecDuplex | None = None
+        self.aec_backend: str = "none"
         self._loop: asyncio.AbstractEventLoop | None = None
 
         self._soniox_task: asyncio.Task[None] | None = None
@@ -429,6 +439,7 @@ class AmbientOrchestrator(
         s = self.settings
         return {
             "use_jev": self.use_jev,
+            "aec_backend": self.aec_backend,
             "stt_provider": getattr(s, "stt_provider", "soniox"),
             "stt_endpoint_hold_sec": getattr(s, "stt_endpoint_hold_sec", 0.9),
             "stt_speak_quiet_sec": getattr(s, "stt_speak_quiet_sec", 0.6),
@@ -493,6 +504,7 @@ class AmbientOrchestrator(
             work_dir=str(self.work_dir),
             work_dir_name=self.work_dir_name,
             response_style_source=self.response_style.source,
+            aec_backend=self.aec_backend,
             active_remaining_sec=rem if self.mode == "ACTIVE" else 0,
             soniox_connected=self.soniox_connected,
             camera_connected=self.camera is not None,
@@ -529,6 +541,8 @@ class AmbientOrchestrator(
             self._log(f"[OK ] MySQL 8 接続済み ({self.settings.mysql_host}:{self.settings.mysql_port}/{self.settings.mysql_database})")
         else:
             self._log("[WARN] MySQL 8 未接続（docker compose up -d で有効化。現在はメモリのみで継続）")
+
+        self._init_platform_aec()
 
         # 2. TTS (Vercel AI Gateway ElevenLabs Flash default, or local Supertonic/Kokoro/VOICEVOX)
         if await self.tts.start():
@@ -616,6 +630,7 @@ class AmbientOrchestrator(
         await self.claude_main.close()
         await self.opus_manager.close_all()
         await self.tts.close()
+        self._stop_macos_aec()
         await self.mysql.close()
         if self.camera is not None:
             self.camera.stop()
@@ -648,6 +663,7 @@ class AmbientOrchestrator(
                 # Let the Soniox mic stream close before the wake monitor opens the
                 # same AEC source (avoids a brief double-open / TTS echo pickup).
                 await asyncio.wait({soniox_task}, timeout=3.0)
+            self._stop_macos_aec()
             self._start_wake_monitor()
             if self._reports.current is not None:
                 # Mic is off in SLEEP: nobody can answer the offer -> keep it for later.
@@ -660,9 +676,66 @@ class AmbientOrchestrator(
             self._pending_by_speaker.clear()
             self._log(f"[MODE] -> ACTIVE (session={self.session_id})")
             self._stop_wake_monitor()
+            self._start_macos_aec_if_enabled()
             self._start_soniox()
             self._start_local_stt()
             await self._flush_pending_reports()
+
+    def _init_platform_aec(self) -> None:
+        """Initialize OS-native AEC (macOS VoiceProcessingIO) and log active AEC backend clearly."""
+        if not self.use_mic:
+            self.aec_backend = "none"
+            self._log("[INFO] AEC: マイク無効 (--no-mic) のためスキップ")
+            return
+        mode_key, desc = detect_platform_aec_summary(
+            macos_aec_enabled=bool(getattr(self.settings, "macos_aec_enabled", True)),
+            mic_device=self.mic_device,
+        )
+        if mode_key == "macos:vpio":
+            self._start_macos_aec_if_enabled(log_startup=True)
+            return
+        self.aec_backend = mode_key
+        if mode_key == "linux:pipewire":
+            self._log(f"[OK ] AEC: {desc}")
+        else:
+            self._log(f"[INFO] AEC: {desc}")
+
+    def _start_macos_aec_if_enabled(self, *, log_startup: bool = False) -> None:
+        if (
+            sys.platform != "darwin"
+            or not self.use_mic
+            or self.mic_device is not None
+            or not bool(getattr(self.settings, "macos_aec_enabled", True))
+        ):
+            return
+        if self.macos_aec is not None and self.macos_aec.is_running:
+            self.tts.set_audio_output(self.macos_aec)
+            return
+        try:
+            cache_dir = self.workspace_dir / "cache"
+            duplex = MacosAecDuplex(cache_dir=cache_dir)
+            duplex.start()
+            self.macos_aec = duplex
+            self.tts.set_audio_output(duplex)
+            self.aec_backend = "macos:vpio"
+            if log_startup:
+                self._log("[OK ] AEC: macOS CoreAudio VoiceProcessingIO (OS ネイティブ AEC 稼働中)")
+                self._emit_chat("system", "AEC", "macOS VoiceProcessingIO (ネイティブ AEC) 有効")
+        except (MacosAecUnavailableError, Exception) as exc:
+            self.macos_aec = None
+            self.tts.set_audio_output(None)
+            self.aec_backend = "fallback"
+            self._log(f"[WARN] AEC: macOS VoiceProcessingIO 起動失敗（sounddevice + EchoGuard で継続）: {exc}")
+
+    def _stop_macos_aec(self) -> None:
+        self.tts.set_audio_output(None)
+        duplex = self.macos_aec
+        if duplex is not None:
+            try:
+                duplex.stop()
+            except Exception:
+                pass
+            self.macos_aec = None
 
     async def toggle_mode(self) -> Mode:
         await self.set_mode("SLEEP" if self.mode == "ACTIVE" else "ACTIVE")

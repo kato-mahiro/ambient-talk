@@ -211,9 +211,11 @@ class TtsPlayer:
         on_synth_done: Callable[[str, float, float], None] | None = None,
         normalize: bool = True,
         track_progress: bool = True,
+        audio_output: Any | None = None,
     ) -> None:
         self._normalize = normalize
         self._track_progress = track_progress
+        self._audio_output: Any | None = audio_output
         self.progress = SpeechProgressTracker()
         self._play_frac = 0.0
         self.client = client
@@ -332,6 +334,10 @@ class TtsPlayer:
     def unduck(self) -> None:
         self._gain = 1.0
 
+    def set_audio_output(self, audio_output: Any | None) -> None:
+        """Attach or detach an external full-duplex audio output (e.g. macOS VoiceProcessingIO)."""
+        self._audio_output = audio_output
+
     def stop(self) -> SpeechInterruption | None:
         """Immediately halt playback and discard all queued/in-flight utterances (barge-in).
 
@@ -349,6 +355,12 @@ class TtsPlayer:
                 snap = None
         self._generation += 1
         self._stop_event.set()
+        out = self._audio_output
+        if out is not None and hasattr(out, "clear_speaker"):
+            try:
+                out.clear_speaker()
+            except Exception:
+                pass
         for q in (self._text_queue, self._audio_queue):
             while not q.empty():
                 try:
@@ -368,6 +380,19 @@ class TtsPlayer:
             self._speaking_since = now
         self._speaking = True
         try:
+            out = self._audio_output
+            if out is not None and getattr(out, "is_running", False):
+                def _on_prog(frac: float) -> None:
+                    self._play_frac = frac
+
+                out.play_blocking(
+                    samples,
+                    samplerate,
+                    gain_fn=lambda: self._gain,
+                    stop_event=self._stop_event,
+                    on_progress=_on_prog,
+                )
+                return
             with sd.OutputStream(samplerate=samplerate, channels=1, dtype="float32", blocksize=block) as stream:
                 while pos < total and not self._stop_event.is_set():
                     chunk = samples[pos : pos + block]

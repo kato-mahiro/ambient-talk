@@ -136,6 +136,7 @@ async def stream_mic_to_soniox(
     on_partial: Callable[[list[SpeakerSegment], list[SpeakerSegment]], None] | None = None,
     on_endpoint: Callable[[list[SpeakerSegment]], None] | None = None,
     on_audio_pcm: Callable[[bytes, float], None] | None = None,
+    aec_duplex: Any | None = None,
 ) -> None:
     """Stream live microphone audio to Soniox with optional real-time speaker diarization."""
     if not api_key:
@@ -143,16 +144,21 @@ async def stream_mic_to_soniox(
 
     loop = asyncio.get_running_loop()
     audio_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=100)
-    device = resolve_input_device(device)
+    use_aec_duplex = aec_duplex is not None and getattr(aec_duplex, "is_running", False)
+    if not use_aec_duplex:
+        device = resolve_input_device(device)
 
-    try:
-        sd.check_input_settings(device=device, channels=1, samplerate=TARGET_SAMPLE_RATE, dtype="float32")
+        try:
+            sd.check_input_settings(device=device, channels=1, samplerate=TARGET_SAMPLE_RATE, dtype="float32")
+            capture_rate = TARGET_SAMPLE_RATE
+        except Exception:
+            dev_info = sd.query_devices(device, kind="input")
+            capture_rate = int(dev_info["default_samplerate"])
+
+        blocksize = max(160, int(capture_rate * 0.08))
+    else:
         capture_rate = TARGET_SAMPLE_RATE
-    except Exception:
-        dev_info = sd.query_devices(device, kind="input")
-        capture_rate = int(dev_info["default_samplerate"])
-
-    blocksize = max(160, int(capture_rate * 0.08))
+        blocksize = 1280
 
     def _audio_callback(indata: np.ndarray, frames: int, time_info: Any, status: sd.CallbackFlags) -> None:
         if status:
@@ -228,6 +234,42 @@ async def stream_mic_to_soniox(
                     if final_segs and on_endpoint:
                         on_endpoint(final_segs)
                     final_tokens.clear()
+
+        if use_aec_duplex:
+            if hasattr(aec_duplex, "clear_mic"):
+                aec_duplex.clear_mic()
+
+            async def _duplex_sender() -> None:
+                while getattr(aec_duplex, "is_running", False):
+                    pcm = aec_duplex.read_mic_16k_pcm(80)
+                    if not pcm:
+                        await asyncio.sleep(0.015)
+                        continue
+                    if on_audio_pcm is not None:
+                        on_audio_pcm(pcm, time.monotonic())
+                    await ws.send(pcm)
+                    await asyncio.sleep(0.01)
+
+            sender_task = asyncio.create_task(_duplex_sender())
+            receiver_task = asyncio.create_task(_receiver())
+            try:
+                done, pending = await asyncio.wait(
+                    {sender_task, receiver_task},
+                    return_when=asyncio.FIRST_EXCEPTION,
+                )
+                for task in pending:
+                    task.cancel()
+                for task in done:
+                    if exc := task.exception():
+                        raise exc
+            finally:
+                sender_task.cancel()
+                receiver_task.cancel()
+                try:
+                    await ws.send("")
+                except Exception:
+                    pass
+            return
 
         with sd.InputStream(
             device=device,

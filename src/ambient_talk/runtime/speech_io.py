@@ -398,6 +398,7 @@ class SpeechIoMixin:
                         local.feed_pcm(pcm)
 
                 provider = (getattr(self.settings, "stt_provider", "soniox") or "soniox").strip().lower()
+                aec_duplex = self.macos_aec if (self.macos_aec is not None and self.macos_aec.is_running) else None
                 if provider == "elevenlabs":
                     await stream_mic_to_elevenlabs(
                         self.settings.elevenlabs_api_key,
@@ -407,6 +408,7 @@ class SpeechIoMixin:
                         on_partial=_on_partial,
                         on_endpoint=_on_endpoint,
                         on_audio_pcm=_on_audio_pcm,
+                        aec_duplex=aec_duplex,
                     )
                 else:
                     await stream_mic_to_soniox(
@@ -418,6 +420,7 @@ class SpeechIoMixin:
                         on_partial=_on_partial,
                         on_endpoint=_on_endpoint,
                         on_audio_pcm=_on_audio_pcm,
+                        aec_duplex=aec_duplex,
                     )
             except asyncio.CancelledError:
                 self.soniox_connected = False

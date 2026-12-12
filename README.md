@@ -9,7 +9,7 @@ PC の前で普通に話すだけで、呼びかけ・質問・会話の続き�
 | 顔・口の認識 | MediaPipe + InsightFace(MobileFaceNet) による顔 ID、LR-ASD (ONNX) による「実際に話している人」の判定 |
 | 頭脳 | Claude Code（`claude` CLI を子プロセスで常駐起動。メイン=sonnet、裏タスク=sonnet/opus） |
 | 音声合成 (TTS) | ElevenLabs Flash v2.5（Vercel AI Gateway 経由）。ローカルの Supertonic / Kokoro / VOICEVOX も選択可 |
-| エコー対策 | PipeWire WebRTC AEC ＋ アプリ側 `EchoGuard` |
+| エコー対策 | Linux: PipeWire WebRTC AEC / macOS: CoreAudio VoiceProcessingIO（自動有効）＋ アプリ側 `EchoGuard` |
 | ログ | MySQL 8（ngram 全文検索） |
 
 ## アーキテクチャ

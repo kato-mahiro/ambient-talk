@@ -225,6 +225,8 @@ class Settings(BaseSettings):
     acp_trust_unverified_agent: bool = False  # allow ACP agents whose approval behaviour cannot be enforced
     acp_request_timeout_sec: float = 60.0
 
+    # macOS native CoreAudio VoiceProcessingIO (hardware-assisted AEC; ignored on Linux)
+    macos_aec_enabled: bool = True
     # Local perception & identity registries
     data_dir: str = "data"
     models_dir: str = "models"

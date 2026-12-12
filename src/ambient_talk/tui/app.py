@@ -294,8 +294,10 @@ class AmbientDebugApp(App[None]):
         main_lbl = st.main_agent_label or self.orchestrator.main_model_label
         sub_lbl = st.sub_agent_label or getattr(self.orchestrator, "sub_agent_label", "")
         dir_lbl = st.work_dir_name or getattr(self.orchestrator, "work_dir_name", "")
+        aec_lbl = st.aec_backend or getattr(self.orchestrator, "aec_backend", "none")
         lines = [
             f"DIR  ({dir_lbl or '-'})",
+            f"AEC  ({aec_lbl})",
             f"MAIN ({main_lbl}): {main_state}",
             f"SUB  ({sub_lbl or '-'})",
             f"SESSION: {sid_short}",

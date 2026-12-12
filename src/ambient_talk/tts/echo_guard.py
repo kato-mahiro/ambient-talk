@@ -183,13 +183,25 @@ class EchoGuard:
         ts = time.monotonic() if now is None else now
         in_tail = last_tts_ended_at > 0 and (ts - last_tts_ended_at) <= self.tail_guard_sec
         in_echo_window = ai_speaking or in_tail
+        anyone_talking = bool(faces) and any(bool(f.get("mouth_moving")) for f in faces)
         if not in_echo_window:
+            # Even after tail_guard_sec (e.g. delayed by STT endpoint hold), catch near-exact
+            # echoes of recent AI speech within memory_sec when visible faces show no mouth motion.
+            if faces and not anyone_talking and self._spoken:
+                delayed_sim = self.text_echo_similarity(raw_text, kana_text, now=ts)
+                if delayed_sim >= 0.85:
+                    if speaker_label:
+                        self._ai_speaker_label = speaker_label
+                    return EchoCheckResult(
+                        is_echo=True,
+                        reason=f"delayed_text_match(sim={delayed_sim:.2f})",
+                        similarity=delayed_sim,
+                    )
             return EchoCheckResult(is_echo=False, reason="outside_window")
 
         # 1. Contiguous text / phonetic overlap against recent AI utterances
         # If a visible person is actively speaking (LR-ASD mouth_moving=True), require near-exact
         # echo (>= 0.96) so humans repeating or quoting the AI ("え、スライドを作る人？何の話？") pass.
-        anyone_talking = bool(faces) and any(bool(f.get("mouth_moving")) for f in faces)
         effective_sim_th = 0.96 if anyone_talking else self.similarity_threshold
         sim = self.text_echo_similarity(raw_text, kana_text, now=ts)
         if sim >= effective_sim_th:

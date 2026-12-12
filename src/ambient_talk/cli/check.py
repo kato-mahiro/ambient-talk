@@ -18,6 +18,11 @@ from ..agents.presets import (
 from ..agents.workspace import resolve_app_path
 from ..config import Settings
 from ..reading import to_hiragana_reading
+from ..stt.macos_aec import (
+    MacosAecUnavailableError,
+    detect_platform_aec_summary,
+    ensure_vpio_dylib,
+)
 from ..stt.soniox import probe_soniox
 from ..tts.gateway import GatewayTtsClient
 from ..tts.kokoro import KokoroTtsClient
@@ -42,6 +47,20 @@ async def _check_all(
     if project_config is not None:
         sources = ", ".join(project_config.sources) if project_config.sources else "none"
         print(f"[INFO] Project policy/config: {sources}")
+
+    aec_key, aec_desc = detect_platform_aec_summary(
+        macos_aec_enabled=bool(getattr(settings, "macos_aec_enabled", True))
+    )
+    if aec_key == "macos:vpio":
+        try:
+            dylib = ensure_vpio_dylib()
+            print(f"[OK]   AEC: {aec_desc} (bridge={dylib.name})")
+        except MacosAecUnavailableError as exc:
+            print(f"[WARN] AEC: {aec_desc} not ready ({exc})")
+    elif aec_key == "linux:pipewire":
+        print(f"[OK]   AEC: {aec_desc}")
+    else:
+        print(f"[INFO] AEC: {aec_desc}")
 
     # 1. Reading converter (local SudachiPy -> full hiragana pair)
     sample = "人気のない市場で大きい自信が来たら"
