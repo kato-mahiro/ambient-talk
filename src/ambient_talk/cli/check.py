@@ -9,6 +9,11 @@ import aiomysql
 
 from ..agents.claude_session import run_claude_probe
 from ..agents.jev import JevClient
+from ..agents.presets import (
+    AgentSelectionError,
+    describe_configured_agents,
+    validate_agent_executables,
+)
 from ..config import Settings
 from ..reading import to_hiragana_reading
 from ..stt.soniox import probe_soniox
@@ -132,9 +137,19 @@ async def _check_all(settings: Settings, *, skip_claude: bool = False) -> None:
     except Exception as exc:
         print(f"[WARN] MySQL 8 ({settings.mysql_host}:{settings.mysql_port}): not reachable yet ({exc})")
 
-    # 6. Claude Code CLI
+    # 6. Configured Agents & CLI check
+    main_label, sub_label = describe_configured_agents(settings)
+    print(f"[INFO] Agents: main={main_label} / sub={sub_label}")
+    try:
+        validate_agent_executables(settings)
+        print(f"[OK]   Agent executables: ready (main={main_label}, sub={sub_label})")
+    except AgentSelectionError as exc:
+        print(f"[FAIL] Agent executables: {exc}")
+
     if skip_claude:
         print("[SKIP] Claude Code CLI: skipped by flag")
+    elif settings.main_backend.strip().lower() != "claude":
+        print(f"[SKIP] Claude Code CLI probe: main backend is {main_label}")
     else:
         try:
             t0 = time.perf_counter()

@@ -19,6 +19,7 @@ from ..agents.claude_tasks import OpusTaskManager
 from ..agents.decision import ActionKind
 from ..agents.jev import JevClient, JevScores
 from ..agents.permissions import PermissionRequest
+from ..agents.presets import format_agent_label
 from ..agents.protocol import DIRECT_SYSTEM_PROMPT, MAIN_SYSTEM_PROMPT, BackgroundTask
 from ..agents.workspace import detect_cli_executable, detect_project_root, ensure_claude_workspace
 from ..config import Settings
@@ -49,6 +50,8 @@ class StatusSnapshot:
     use_jev: bool = False
     session_id: str = ""
     claude_session_id: str = ""
+    main_agent_label: str = ""
+    sub_agent_label: str = ""
     active_remaining_sec: int = 600
     soniox_connected: bool = False
     camera_connected: bool = False
@@ -165,6 +168,12 @@ class AmbientOrchestrator(
         self._main_notice = ""
         main: ClaudeMainSession | AcpMainSession | None = None
         self.main_model_label = settings.claude_main_model
+        self.main_agent_label = format_agent_label(
+            backend="claude",
+            claude_model=settings.claude_main_model,
+            acp_command=settings.acp_command,
+            acp_model="",
+        )
         if settings.main_backend.strip().lower() == "acp":
             acp_main_model = settings.acp_main_model.strip() or settings.acp_model.strip()
             try:
@@ -180,7 +189,13 @@ class AmbientOrchestrator(
                     readonly_tools=settings.acp_main_readonly_tools_enabled,
                     on_log=self._log,
                 )
-                self.main_model_label = f"acp:{acp_main_model or 'default'}"
+                self.main_agent_label = format_agent_label(
+                    backend="acp",
+                    claude_model="",
+                    acp_command=settings.acp_command,
+                    acp_model=acp_main_model,
+                )
+                self.main_model_label = self.main_agent_label
                 readonly_note = "read-only tools" if settings.acp_main_readonly_tools_enabled else "no tools"
                 self._main_notice = (
                     f"[ACP] メイン窓口は ACP バックエンドを使います: {' '.join(main.argv)}"
@@ -200,6 +215,13 @@ class AmbientOrchestrator(
                 autocompact_pct=settings.claude_autocompact_pct,
                 on_log=self._log,
             )
+            self.main_agent_label = format_agent_label(
+                backend="claude",
+                claude_model=settings.claude_main_model,
+                acp_command=settings.acp_command,
+                acp_model="",
+            )
+            self.main_model_label = settings.claude_main_model
         self.claude_main: ClaudeMainSession | AcpMainSession = main
         add_dirs = [d.strip() for d in settings.claude_add_dirs.split(",") if d.strip()]
         add_dirs.append(str(project_root))
@@ -216,6 +238,12 @@ class AmbientOrchestrator(
         }
         task_mgr: OpusTaskManager | None = None
         self._backend_notice = ""
+        self.sub_agent_label = format_agent_label(
+            backend="claude",
+            claude_model=settings.claude_sub_model,
+            acp_command=settings.acp_command,
+            acp_model="",
+        )
         if settings.sub_backend.strip().lower() == "acp":
             try:
                 task_mgr = AcpTaskManager(
@@ -226,11 +254,23 @@ class AmbientOrchestrator(
                     request_timeout_sec=settings.acp_request_timeout_sec,
                     **task_kwargs,
                 )
+                self.sub_agent_label = format_agent_label(
+                    backend="acp",
+                    claude_model="",
+                    acp_command=settings.acp_command,
+                    acp_model=settings.acp_model,
+                )
                 self._backend_notice = f"[ACP] 裏タスクは ACP バックエンドを使います: {' '.join(task_mgr.argv)}"
             except AcpUnsafeConfigError as exc:
                 self._backend_notice = f"[WARN] ACP バックエンドを無効化し Claude に戻しました: {exc}"
         if task_mgr is None:
             task_mgr = OpusTaskManager(model=settings.claude_sub_model, **task_kwargs)
+            self.sub_agent_label = format_agent_label(
+                backend="claude",
+                claude_model=settings.claude_sub_model,
+                acp_command=settings.acp_command,
+                acp_model="",
+            )
         self.opus_manager: OpusTaskManager = task_mgr
         self._pending_permissions: deque[PermissionRequest] = deque()
         self.cues = SoundCuePlayer(enabled=settings.sound_cues, volume=settings.sound_cues_volume)
@@ -345,6 +385,8 @@ class AmbientOrchestrator(
             use_jev=self.use_jev,
             session_id=self.session_id,
             claude_session_id=self.claude_main.session_id or "",
+            main_agent_label=self.main_agent_label,
+            sub_agent_label=self.sub_agent_label,
             active_remaining_sec=rem if self.mode == "ACTIVE" else 0,
             soniox_connected=self.soniox_connected,
             camera_connected=self.camera is not None,
@@ -367,7 +409,8 @@ class AmbientOrchestrator(
         self._loop = asyncio.get_running_loop()
         from .. import __version__
         self._log(f"[SYS] Ambient Talk v{__version__} 起動中...")
-        self._emit_chat("system", "SYS", f"Ambient Talk v{__version__} 起動")
+        self._log(f"[CFG] エージェント: main={self.main_agent_label} / sub={self.sub_agent_label}")
+        self._emit_chat("system", "SYS", f"Ambient Talk v{__version__} 起動 ({self.main_agent_label} / {self.sub_agent_label})")
 
         # 1. MySQL 8 (graceful offline fallback)
         if await self.mysql.connect():
@@ -402,7 +445,7 @@ class AmbientOrchestrator(
             route_mode = "Jev -> Claude" if self.use_jev else "Direct Claude (Jev OFF)"
             sid_short = (self.claude_main.session_id or "auto")[:12]
             self._log(
-                f"[OK ] Claude メイン窓口常駐起動済み (model={self.main_model_label}, {route_mode}, cwd={self.workspace_dir}, session={sid_short})"
+                f"[OK ] メイン窓口常駐起動済み (agent={self.main_agent_label}, sub={self.sub_agent_label}, {route_mode}, cwd={self.workspace_dir}, session={sid_short})"
             )
         except Exception as exc:
             self._log(f"[WARN] Claude 常駐事前起動スキップ: {exc}")

@@ -259,8 +259,19 @@ class AmbientFaceApp(AmbientDebugApp):
         from .. import __version__
 
         stt_prov = (getattr(self.orchestrator.settings, "stt_provider", "soniox") or "soniox").strip().lower()
+        main_lbl = (
+            st.main_agent_label
+            or getattr(self.orchestrator, "main_agent_label", "")
+            or self.orchestrator.main_model_label
+        )
+        sub_lbl = st.sub_agent_label or getattr(self.orchestrator, "sub_agent_label", "")
+        agent_info = (
+            f"AGENT:{main_lbl}"
+            if not sub_lbl or sub_lbl == main_lbl
+            else f"MAIN:{main_lbl} SUB:{sub_lbl}"
+        )
         self.query_one("#face-status", Static).update(
-            f"ドロシー v{__version__}  {mode}   {conns}   STT:{stt_prov}"
+            f"ドロシー v{__version__}  {mode}   {conns}   STT:{stt_prov}   {escape(agent_info)}"
         )
 
     def _render_live_stt(self, state: FaceState) -> None:

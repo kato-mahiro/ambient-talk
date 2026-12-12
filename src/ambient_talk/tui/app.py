@@ -231,7 +231,8 @@ class AmbientDebugApp(App[None]):
         if st.pending_permission is not None:
             activity = f"{spin} ⚠️承認待ち"
         elif st.claude_main_busy:
-            activity = f"{spin} MAIN:{self.orchestrator.main_model_label}生成中"
+            main_lbl = st.main_agent_label or self.orchestrator.main_model_label
+            activity = f"{spin} MAIN:{main_lbl}生成中"
         elif st.jev_busy:
             activity = f"{spin} JEV:判定中"
         elif st.tts_speaking:
@@ -280,8 +281,11 @@ class AmbientDebugApp(App[None]):
     def _render_tasks_panel(self, st: StatusSnapshot, spin: str) -> None:
         main_state = f"{spin} 思考中..." if st.claude_main_busy else "idle"
         sid_short = st.claude_session_id[:12] if st.claude_session_id else "auto"
+        main_lbl = st.main_agent_label or self.orchestrator.main_model_label
+        sub_lbl = st.sub_agent_label or getattr(self.orchestrator, "sub_agent_label", "")
         lines = [
-            f"MAIN ({self.orchestrator.main_model_label}): {main_state}",
+            f"MAIN ({main_lbl}): {main_state}",
+            f"SUB  ({sub_lbl or '-'})",
             f"SESSION: {sid_short}",
             f"未報告キュー: {st.pending_reports} 件",
             "────────────────────",

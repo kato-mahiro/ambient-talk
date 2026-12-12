@@ -15,7 +15,13 @@ if sys.platform == "linux":
 import argparse
 import asyncio
 
-from ..config import load_settings
+from ..agents.presets import (
+    AgentSelectionError,
+    apply_agent_cli_overrides,
+    list_agent_presets,
+    validate_agent_executables,
+)
+from ..config import Settings, load_settings
 from ..tui.app import AmbientDebugApp
 from ..tui.face import AmbientFaceApp
 from .check import _check_all
@@ -24,11 +30,51 @@ from .diag_audio import _run_jev_test, _run_stt_test, _run_tts_test
 from .diag_camera import _run_asd_test, _run_cam_test
 
 
-def main() -> None:
+def _add_agent_args(parser: argparse.ArgumentParser) -> None:
+    presets_txt = ", ".join(list_agent_presets())
+    parser.add_argument(
+        "--agent",
+        type=str,
+        default=None,
+        metavar="AGENT",
+        help=f"メイン・裏のエージェントを一括指定 ({presets_txt})",
+    )
+    parser.add_argument(
+        "--main-agent",
+        type=str,
+        default=None,
+        metavar="AGENT",
+        help=f"メイン窓口のエージェントを個別指定 ({presets_txt}; --agent より優先)",
+    )
+    parser.add_argument(
+        "--sub-agent",
+        type=str,
+        default=None,
+        metavar="AGENT",
+        help=f"裏サブエージェントを個別指定 ({presets_txt}; --agent より優先)",
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        metavar="MODEL",
+        help="メイン窓口のモデルを起動時に上書き",
+    )
+    parser.add_argument(
+        "--sub-model",
+        type=str,
+        default=None,
+        metavar="MODEL",
+        help="裏サブエージェントのモデルを起動時に上書き",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ambient-talk")
     sub = parser.add_subparsers(dest="command")
 
     run_p = sub.add_parser("run", help="Launch Ambient Talk debug & monitoring TUI (MVP)")
+    _add_agent_args(run_p)
     run_p.add_argument("--device", type=int, default=None, help="Audio input device index")
     run_p.add_argument("--camera", type=int, default=None, help="Camera index (default: 0)")
     run_p.add_argument("--no-camera", action="store_true", help="Disable camera perception")
@@ -41,6 +87,7 @@ def main() -> None:
     run_p.add_argument("--workspace", type=str, default=None, help="Dedicated Claude workspace folder (default: ~/.ambient-talk)")
 
     check_p = sub.add_parser("check", help="Run environment and API connectivity checks")
+    _add_agent_args(check_p)
     check_p.add_argument("--skip-claude", action="store_true")
 
     stt_p = sub.add_parser("stt-test", help="Live mic -> Soniox transcription with diarization & RAW/KANA")
@@ -88,10 +135,40 @@ def main() -> None:
     tts_p.add_argument("--steps", type=int, default=None, help="Supertonic synthesis steps (2..8, default: 4)")
     tts_p.add_argument("--no-play", action="store_true", help="Synthesize only without audio playback")
 
-    args = parser.parse_args()
+    return parser
+
+
+def resolve_cli_settings(
+    settings: Settings,
+    args: argparse.Namespace,
+    *,
+    validate_executables: bool = False,
+) -> Settings:
+    """Apply agent CLI flags to `settings` and optionally verify executables exist."""
+    updated = apply_agent_cli_overrides(
+        settings,
+        agent=getattr(args, "agent", None),
+        main_agent=getattr(args, "main_agent", None),
+        sub_agent=getattr(args, "sub_agent", None),
+        model=getattr(args, "model", None),
+        sub_model=getattr(args, "sub_model", None),
+    )
+    if validate_executables:
+        validate_agent_executables(updated)
+    return updated
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
     settings = load_settings()
 
     if args.command == "run":
+        try:
+            settings = resolve_cli_settings(settings, args, validate_executables=True)
+        except AgentSelectionError as exc:
+            print(f"エラー: {exc}", file=sys.stderr)
+            raise SystemExit(2) from None
         use_jev_override: bool | None = True if args.use_jev else (False if args.no_jev else None)
         app_cls = AmbientFaceApp if args.face else AmbientDebugApp
         app = app_cls(
@@ -164,4 +241,9 @@ def main() -> None:
             )
         )
     else:
+        try:
+            settings = resolve_cli_settings(settings, args, validate_executables=False)
+        except AgentSelectionError as exc:
+            print(f"エラー: {exc}", file=sys.stderr)
+            raise SystemExit(2) from None
         asyncio.run(_check_all(settings, skip_claude=getattr(args, "skip_claude", False)))
