@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import av
@@ -242,3 +243,86 @@ def test_cli_parses_phone_flags() -> None:
     assert args.command == "run"
     assert args.phone is True
     assert args.phone_port == 8445
+
+
+@pytest.mark.asyncio
+async def test_phone_bridge_vision_assets_and_visual_scene_ws(tmp_path: Path) -> None:
+    duplex = PhoneDuplex()
+    update_visual = MagicMock()
+    orch = SimpleNamespace(
+        active_permission=None,
+        _pending_subagent_confirm=None,
+        submit_manual_text=AsyncMock(),
+        barge_in_stop=AsyncMock(),
+        toggle_mode=AsyncMock(),
+        resolve_permission=AsyncMock(),
+        update_external_visual_scene=update_visual,
+        get_status=lambda: SimpleNamespace(
+            mode="ACTIVE",
+            soniox_connected=True,
+            tts_speaking=False,
+            claude_main_busy=False,
+            tasks=[],
+            pending_permission=None,
+            work_dir_name="demo-repo",
+            main_agent_label="claude",
+        ),
+    )
+    # Pre-populate a fake cached JS asset to verify same-origin serving without hitting network.
+    cached = tmp_path / "web" / "mediapipe" / "vision_bundle.mjs"
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    cached.write_text("export const ok = true;\n", encoding="utf-8")
+
+    server = PhoneBridgeServer(
+        duplex=duplex,
+        orchestrator=orch,
+        token="secret-token",
+        models_dir=tmp_path,
+    )
+    port = await server.start(host="127.0.0.1", port=0)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        async with aiohttp.ClientSession() as client:
+            # Unauthorized asset fetch -> 403
+            async with client.get(f"{base}/vision-assets/vision_bundle.mjs") as r:
+                assert r.status == 403
+            # Disallowed path / traversal -> 404
+            async with client.get(f"{base}/vision-assets/../secret.txt?token=secret-token") as r:
+                assert r.status == 404
+            # Allowed cached asset -> 200 with JS content-type and long cache header
+            async with client.get(f"{base}/vision-assets/vision_bundle.mjs?token=secret-token") as r:
+                assert r.status == 200
+                assert "javascript" in r.headers.get("Content-Type", "")
+                assert "immutable" in r.headers.get("Cache-Control", "")
+                assert "export const ok" in await r.text()
+
+            # WebSocket visual_scene message forwards structured VisualScene and clears on disconnect
+            async with client.ws_connect(f"ws://127.0.0.1:{port}/ws?token=secret-token") as ws:
+                _init = await ws.receive_json(timeout=2.0)
+                await ws.send_json(
+                    {
+                        "type": "visual_scene",
+                        "scene": {
+                            "source": "phone",
+                            "camera_active": True,
+                            "people": [
+                                {"id": "person_1", "x_norm": 0.22, "yaw_deg": 30.0, "body_facing": "right"},
+                                {"id": "person_2", "x_norm": 0.78, "yaw_deg": -30.0, "body_facing": "left"},
+                            ],
+                        },
+                    }
+                )
+                await ws.send_json({"type": "ping"})
+                pong = await ws.receive_json(timeout=2.0)
+                while pong.get("type") != "pong":
+                    pong = await ws.receive_json(timeout=2.0)
+
+            # First call received the parsed VisualScene with inferred facing_each_other relation
+            assert update_visual.call_count >= 2
+            first_scene = update_visual.call_args_list[0].args[0]
+            assert first_scene is not None
+            assert "facing_each_other" in first_scene.relations
+            # Disconnect cleared the external visual scene with None
+            assert update_visual.call_args_list[-1].args[0] is None
+    finally:
+        await server.stop()

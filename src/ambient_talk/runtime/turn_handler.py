@@ -8,6 +8,7 @@ from typing import Any
 
 from ..agents.instructions import collect_agent_call_names
 from ..agents.permissions import parse_voice_approval
+from ..perception.scene import VisualScene, format_visual_context_for_prompt
 from ..reading import to_hiragana_reading
 from .barge_in import BargeInMixin
 
@@ -91,7 +92,13 @@ class TurnHandlerMixin:
         turn_started = started_at if started_at is not None else now_ts
         pop_partials = getattr(self, "_pop_recent_partials", None)
         partials = pop_partials() if callable(pop_partials) else []
-        faces = self.camera.get_recent_faces_snapshot(window_sec=2.5) if self.camera else []
+        get_scene = getattr(self, "get_visual_scene", None)
+        visual_scene: VisualScene | None = get_scene(window_sec=2.5) if callable(get_scene) else None
+        faces = (
+            visual_scene.to_legacy_faces()
+            if visual_scene is not None
+            else (self.camera.get_recent_faces_snapshot(window_sec=2.5) if self.camera else [])
+        )
         ai_speaking = self.tts.is_speaking
         echo_checked = False
         echo_reason = ""
@@ -183,6 +190,7 @@ class TurnHandlerMixin:
             is_manual=is_manual,
             forced_action=forced_action,
             faces=faces,
+            visual_scene=visual_scene,
             ai_speaking=ai_speaking,
             now_ts=now_ts,
             partials=partials,
@@ -269,6 +277,7 @@ class TurnHandlerMixin:
         faces: list[dict[str, Any]],
         ai_speaking: bool,
         now_ts: float,
+        visual_scene: VisualScene | None = None,
         partials: list[str] | None = None,
         echo_checked: bool = False,
         echo_reason: str = "",
@@ -332,73 +341,14 @@ class TurnHandlerMixin:
         face_names = ", ".join(f["face_id"] for f in faces) if faces else "none"
         ts = time.strftime("%H:%M:%S")
 
-        # Zero-cost local pre-filter: if visible faces exist, nobody on camera is speaking (LR-ASD),
-        # not right after AI spoke, and no wake/callout keywords -> skip LLM (saves quota on TV).
-        # Camera is auxiliary only: when no face is visible (off-camera speech), never skip here.
+        # Visual context is passed as factual reference to the LLM (no hardcoded LOCAL_NO_MOUTH drop).
         has_callout = self._has_callout_hint(combined_raw, combined_kana)
-        anyone_mouth_moving = any(bool(f.get("mouth_moving")) for f in faces)
         engaged_recently = any(
             e.get("role") == "user"
             and e.get("speaker_label") == primary_spk
             and (now_ts - e.get("ts", 0.0)) <= 120.0
             for e in self._ai_dialogue_history
         )
-        if (
-            not is_manual
-            and forced_action is None
-            and self.active_permission is None
-            and self._pending_subagent_confirm is None
-            and faces
-            and not anyone_mouth_moving
-            and not has_callout
-            and not engaged_recently
-            and (sec_since_ai is None or sec_since_ai > 12.0)
-        ):
-            self._ambient_background_log.append(
-                {"speaker_label": primary_spk, "text": combined_raw, "ts": now_ts}
-            )
-            self._record_speaker_outcome({u_spk for u_spk, _ in merged_lines}, replied=False, now_ts=now_ts)
-            self._log(f"[{ts}] 📺 カメラ無発話スキップ (Direct) | [{primary_spk}] {combined_raw} (faces={face_names})")
-            self._emit_chat("system", "判定", f"📺 カメラ無発話スルー: {combined_raw}")
-            self._emit_turn_trace(
-                speaker=primary_spk,
-                raw_text=combined_raw,
-                kana_text=combined_kana,
-                is_manual=is_manual,
-                ai_speaking=ai_speaking,
-                sec_since_ai=sec_since_ai,
-                faces=faces,
-                route="direct_local",
-                outcome="LOCAL_NO_MOUTH",
-                reason="no_callout_and_not_recently_engaged_with_faces",
-                partials=partials,
-                echo_checked=echo_checked,
-                echo_reason=echo_reason,
-                echo_similarity=echo_similarity,
-                has_callout=has_callout,
-                engaged_recently=engaged_recently,
-                queue_wait_ms=queue_wait_ms,
-                total_ms=(time.monotonic() - turn_started) * 1000.0,
-            )
-            if self.mysql.connected:
-                try:
-                    await self.mysql.log_utterance(
-                        session_id=self.session_id,
-                        raw_text=combined_raw,
-                        reading_kana=combined_kana,
-                        speaker_label=primary_spk,
-                        faces_snapshot=faces,
-                        location="unknown",
-                        snr_db=None,
-                        decision="LOCAL_NO_MOUTH",
-                        is_addressed=0.0,
-                        is_meaningful_log=0.2,
-                        needs_proactive_action=0.0,
-                        proactive_triggered=False,
-                    )
-                except Exception:
-                    pass
-            return
 
         # Zero-cost local fast-path for pure backchannels ("うん", "そっか", "はい") when no offer/permission is active.
         norm_combined = "".join(ch for ch in combined_raw if ch.isalnum())
@@ -492,6 +442,11 @@ class TurnHandlerMixin:
             else ""
         )
         speaker_context_line = self._format_speaker_context([u_spk for u_spk, _ in merged_lines], now_ts)
+        if visual_scene is None:
+            get_scene = getattr(self, "get_visual_scene", None)
+            if callable(get_scene) and (self.camera is not None or getattr(self, "_external_visual_scene", None) is not None):
+                visual_scene = get_scene(window_sec=2.5)
+        visual_context_block = format_visual_context_for_prompt(visual_scene, legacy_faces=faces)
         prompt = (
             f"{header}\n"
             f"{ambient_block}"
@@ -501,7 +456,7 @@ class TurnHandlerMixin:
             f"AI発話中(ai_speaking): {ai_speaking} / 前回AI発話からの経過秒数: {sec_since_ai}\n"
             f"{speaker_context_line}"
             f"{speaking_note}"
-            f"カメラ顔情報: {faces}\n"
+            f"{visual_context_block}"
             f"最新発話:\n{utterance_lines}\n"
             f"裏タスクの状況（実行中・最近完了。同じ調査を再依頼しないこと）:\n{running_line}\n"
             f"{commit_note}"

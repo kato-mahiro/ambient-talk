@@ -178,12 +178,17 @@ async def test_all_speakers_reach_llm_with_speaker_context_and_no_other_speaker_
 
 
 @pytest.mark.asyncio
-async def test_local_no_mouth_does_not_pollute_dialogue_history(tmp_path: Path) -> None:
+async def test_silent_face_still_reaches_llm_and_silent_reply_does_not_pollute_dialogue_history(
+    tmp_path: Path,
+) -> None:
     orch = _make_orch(tmp_path)
-    orch.claude_main.send = AsyncMock()  # type: ignore[method-assign]
+    orch.claude_main.send = AsyncMock(  # type: ignore[method-assign]
+        return_value=ClaudeTurnResult(session_id="s1", full_text="<silent/>", spoken_segments=[], is_silent=True)
+    )
     silent_face = [{"face_id": "face_001", "looking_at_cam": False, "mouth_moving": False}]
 
-    # Both consecutive TV/radio sentences must be skipped (not turn engaged_recently=True on #2!)
+    # Camera is soft context (no hardcoded LOCAL_NO_MOUTH drop): LLM decides <silent/>,
+    # and listen-through turns never pollute _ai_dialogue_history.
     for text in ("最初のニュースです。", "二つ目のニュースです。"):
         await orch._handle_direct_utterance(
             spk="S1",
@@ -194,6 +199,6 @@ async def test_local_no_mouth_does_not_pollute_dialogue_history(tmp_path: Path) 
             ai_speaking=False,
             now_ts=time.monotonic(),
         )
-    assert orch.claude_main.send.await_count == 0
+    assert orch.claude_main.send.await_count == 2
     assert len(orch._ai_dialogue_history) == 0
     assert orch._speaker_stats["S1"]["silent"] == 2

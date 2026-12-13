@@ -14,6 +14,8 @@ from typing import Any
 from aiohttp import WSMsgType, web
 from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 
+from ..perception.models import MODELS_DIR, PHONE_VISION_ASSETS, ensure_phone_vision_asset
+from ..perception.scene import VisualScene
 from ..tui.face_art import (
     STATE_COLORS,
     STATE_LABELS,
@@ -41,17 +43,20 @@ class PhoneBridgeServer:
         duplex: PhoneDuplex,
         orchestrator: Any | None = None,
         token: str | None = None,
+        models_dir: Path | None = None,
         on_log: Callable[[str], None] | None = None,
     ) -> None:
         self.duplex = duplex
         self.orchestrator = orchestrator
         self.token = token or secrets.token_urlsafe(24)
+        self._models_dir = models_dir or MODELS_DIR
         self._on_log = on_log
 
         self._app = web.Application()
         self._app.router.add_get("/", self._handle_index)
         self._app.router.add_get("/ws", self._handle_ws)
         self._app.router.add_post("/api/offer", self._handle_offer)
+        self._app.router.add_get("/vision-assets/{asset:.*}", self._handle_vision_asset)
         self._app.router.add_get("/healthz", self._handle_healthz)
 
         self._runner: web.AppRunner | None = None
@@ -68,6 +73,7 @@ class PhoneBridgeServer:
         self._live_stt: str = ""
         self._live_stt_ts: float = 0.0
         self._last_state_json: str = ""
+        self._phone_camera_active: bool = False
 
     def attach_orchestrator(self, orchestrator: Any) -> None:
         self.orchestrator = orchestrator
@@ -201,10 +207,14 @@ class PhoneBridgeServer:
                 "live_stt": live,
                 "muted": self.duplex.muted,
                 "phone_connected": self.duplex.connected,
+                "camera_active": self._phone_camera_active,
+                "visual_summary": "",
                 "work_dir_name": "",
                 "main_agent_label": "",
             }
         st = orch.get_status()
+        get_scene = getattr(orch, "get_visual_scene", None)
+        v_scene = get_scene(window_sec=2.5) if callable(get_scene) else None
         fs = state_from_snapshot(st, listening=bool(live) and not st.tts_speaking)
         border_c, pupil_c = STATE_COLORS[fs]
         perm = st.pending_permission
@@ -239,6 +249,8 @@ class PhoneBridgeServer:
             "live_stt": live,
             "muted": self.duplex.muted,
             "phone_connected": self.duplex.connected,
+            "camera_active": bool(v_scene.camera_active) if v_scene is not None else self._phone_camera_active,
+            "visual_summary": v_scene.summary if (v_scene is not None and v_scene.camera_active) else "",
             "work_dir_name": st.work_dir_name,
             "main_agent_label": st.main_agent_label,
         }
@@ -270,6 +282,32 @@ class PhoneBridgeServer:
 
     async def _handle_healthz(self, request: web.Request) -> web.Response:
         return web.json_response({"ok": True, "phone_connected": self.duplex.connected})
+
+    async def _handle_vision_asset(self, request: web.Request) -> web.StreamResponse:
+        if not self._is_authorized(request):
+            return web.Response(status=403, text="Forbidden")
+        asset = str(request.match_info.get("asset") or "").lstrip("/")
+        if asset not in PHONE_VISION_ASSETS:
+            return web.Response(status=404, text="Not found")
+        try:
+            path = await asyncio.to_thread(
+                ensure_phone_vision_asset,
+                asset,
+                models_dir=self._models_dir,
+            )
+        except Exception as exc:
+            self._log(f"[PHONE CAM WARN] ビジョンモデル取得失敗 ({asset}): {exc}")
+            return web.Response(status=502, text=f"Failed to fetch asset: {exc}")
+
+        if asset.endswith((".mjs", ".js")):
+            ctype = "application/javascript"
+        elif asset.endswith(".wasm"):
+            ctype = "application/wasm"
+        else:
+            ctype = "application/octet-stream"
+        resp = web.FileResponse(path=path, headers={"Cache-Control": "public, max-age=31536000, immutable"})
+        resp.content_type = ctype
+        return resp
 
     async def _handle_index(self, request: web.Request) -> web.Response:
         if not self._is_authorized(request):
@@ -383,6 +421,10 @@ class PhoneBridgeServer:
         finally:
             if self._active_ws is ws:
                 self._active_ws = None
+                if self._phone_camera_active:
+                    self._phone_camera_active = False
+                    if self.orchestrator is not None and hasattr(self.orchestrator, "update_external_visual_scene"):
+                        self.orchestrator.update_external_visual_scene(None)
                 self._log("[PHONE] スマホ画面 (WebSocket) が切断しました")
         return ws
 
@@ -408,6 +450,20 @@ class PhoneBridgeServer:
         if cmd == "hangup":
             await self._close_peer()
             self._last_state_json = ""
+            return
+        if cmd == "visual_scene":
+            raw_scene = data.get("scene")
+            if isinstance(raw_scene, dict):
+                scene = VisualScene.from_dict(raw_scene, default_source="phone")
+                prev_active = self._phone_camera_active
+                self._phone_camera_active = bool(scene.camera_active)
+                if prev_active != self._phone_camera_active:
+                    self._log(
+                        f"[PHONE CAM] スマホローカル視覚認識: {'ON' if self._phone_camera_active else 'OFF'}"
+                    )
+                if orch is not None and hasattr(orch, "update_external_visual_scene"):
+                    orch.update_external_visual_scene(scene if scene.camera_active else None)
+                self._last_state_json = ""
             return
         if orch is None:
             return

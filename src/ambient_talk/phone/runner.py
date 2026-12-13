@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from ..agents.instructions import ProjectConfig, ResponseStyle
+from ..agents.workspace import resolve_app_path
 from ..config import Settings
 from ..runtime.orchestrator import AmbientOrchestrator
 from .audio import PhoneDuplex
@@ -33,7 +34,11 @@ async def run_phone_bridge(
         print(line, flush=True)
 
     duplex = PhoneDuplex()
-    server = PhoneBridgeServer(duplex=duplex, on_log=_print_log)
+    server = PhoneBridgeServer(
+        duplex=duplex,
+        models_dir=resolve_app_path(settings.models_dir),
+        on_log=_print_log,
+    )
     ts_handle = TailscaleServeHandle()
     orch: AmbientOrchestrator | None = None
 

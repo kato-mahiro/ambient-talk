@@ -34,11 +34,22 @@ def test_echo_guard_drops_misheard_homophone_echo_via_kana():
 
 
 def test_echo_guard_drops_during_tts_when_no_visible_mouth_moves():
-    guard = EchoGuard()
-    guard.record_ai_speech("今日の天気は晴れです。", now=100.0)
+    # By default (visual_mouth_drop=False), unrelated speech is NOT hard-dropped just because
+    # camera mouth detection was false; opting in keeps the legacy strict visual drop.
+    default_guard = EchoGuard()
+    default_guard.record_ai_speech("今日の天気は晴れです。", now=100.0)
+    res_default = default_guard.check(
+        raw_text="もしもし、こんにちは。",
+        ai_speaking=True,
+        last_tts_ended_at=0.0,
+        faces=[{"face_id": "face_owner", "mouth_moving": False}],
+        now=100.4,
+    )
+    assert res_default.is_echo is False
 
-    # Completely garbled echo text, but nobody in frame is moving their mouth during TTS
-    res = guard.check(
+    strict_guard = EchoGuard(visual_mouth_drop=True)
+    strict_guard.record_ai_speech("今日の天気は晴れです。", now=100.0)
+    res = strict_guard.check(
         raw_text="あーなんかノイズ",
         ai_speaking=True,
         last_tts_ended_at=0.0,

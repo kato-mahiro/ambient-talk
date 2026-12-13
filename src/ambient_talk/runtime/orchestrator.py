@@ -43,6 +43,7 @@ from ..agents.workspace import (
 )
 from ..config import Settings
 from ..perception.camera_worker import CameraWorker
+from ..perception.scene import VisualScene
 from ..storage.mysql_store import MySQLStore
 from ..stt.local_shadow import LocalSttShadow
 from ..stt.macos_aec import (
@@ -346,6 +347,8 @@ class AmbientOrchestrator(
         self._seen_task_ids: set[str] = set()
         self._done_task_ids: set[str] = set()
         self.camera: CameraWorker | None = None
+        self._external_visual_scene: VisualScene | None = None
+        self._external_visual_last_person_ts: float = 0.0
 
         self.soniox_connected: bool = False
 
@@ -496,12 +499,40 @@ class AmbientOrchestrator(
         if self._on_live_stt:
             self._on_live_stt(text)
 
+    def update_external_visual_scene(self, scene: VisualScene | None) -> None:
+        """Accept a lightweight VisualScene JSON snapshot computed on a remote client (e.g. phone)."""
+        now = time.monotonic()
+        if scene is None or not scene.camera_active:
+            self._external_visual_scene = None
+            return
+        scene.updated_at = now
+        if scene.people or scene.person_count > 0:
+            self._external_visual_last_person_ts = now
+            scene.seconds_since_last_person = 0.0
+        elif scene.seconds_since_last_person is None and self._external_visual_last_person_ts > 0.0:
+            scene.seconds_since_last_person = max(0.0, now - self._external_visual_last_person_ts)
+        self._external_visual_scene = scene.finalize()
+
+    def get_visual_scene(
+        self,
+        window_sec: float = 2.5,
+        *,
+        live_speaking: bool = False,
+    ) -> VisualScene:
+        """Return the current unified VisualScene from local PC camera or phone vision."""
+        if self.camera is not None:
+            return self.camera.get_visual_scene(window_sec=window_sec, live_speaking=live_speaking)
+        ext = self._external_visual_scene
+        if ext is not None and (time.monotonic() - ext.updated_at) <= 10.0:
+            if not ext.people and ext.person_count == 0 and self._external_visual_last_person_ts > 0.0:
+                ext.seconds_since_last_person = max(0.0, time.monotonic() - self._external_visual_last_person_ts)
+                ext.finalize()
+            return ext
+        return VisualScene(source="none", camera_active=False).finalize()
+
     def get_status(self) -> StatusSnapshot:
-        faces = (
-            self.camera.get_recent_faces_snapshot(window_sec=1.5, live_speaking=True)
-            if self.camera
-            else []
-        )
+        scene = self.get_visual_scene(window_sec=1.5, live_speaking=True)
+        faces = scene.to_legacy_faces()
         rem = max(0, int(self.settings.active_timeout_seconds - (time.monotonic() - self._last_activity_ts)))
         return StatusSnapshot(
             mode=self.mode,
@@ -515,7 +546,7 @@ class AmbientOrchestrator(
             aec_backend=self.aec_backend,
             active_remaining_sec=rem if self.mode == "ACTIVE" else 0,
             soniox_connected=self.soniox_connected,
-            camera_connected=self.camera is not None,
+            camera_connected=scene.camera_active,
             mysql_connected=self.mysql.connected,
             tts_connected=self.tts.available,
             tts_speaking=self.tts.is_speaking,
@@ -593,10 +624,17 @@ class AmbientOrchestrator(
                     asd_window_sec=self.settings.asd_window_sec,
                     mouth_delta_threshold=self.settings.mouth_delta_threshold,
                     max_unpinned=self.settings.max_unpinned_identities,
+                    pose_enabled=bool(getattr(self.settings, "camera_pose_enabled", True)),
+                    asd_enabled=bool(getattr(self.settings, "camera_asd_enabled", True)),
                 )
                 self.camera.start()
+                cam_feats = ["Face"]
+                if getattr(self.camera, "_pose", None) is not None:
+                    cam_feats.append("Pose-Lite")
+                if getattr(self.camera, "_asd", None) is not None:
+                    cam_feats.append("LR-ASD")
                 self._log(
-                    f"[OK ] カメラ稼働中 (/dev/video{self.camera_index}, owner={self.camera.registry.has_owner}, LR-ASD ONNX)"
+                    f"[OK ] カメラ稼働中 (/dev/video{self.camera_index}, owner={self.camera.registry.has_owner}, {'+'.join(cam_feats)})"
                 )
             except Exception as exc:
                 self.camera = None

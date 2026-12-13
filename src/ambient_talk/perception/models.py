@@ -14,6 +14,33 @@ FACE_LANDMARKER_URL = (
     "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
     "face_landmarker/float16/latest/face_landmarker.task"
 )
+POSE_LANDMARKER_URL = (
+    "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+    "pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"
+)
+MEDIAPIPE_WEB_VERSION = "0.10.18"
+MEDIAPIPE_WEB_BASE_URL = f"https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@{MEDIAPIPE_WEB_VERSION}"
+PHONE_VISION_ASSETS: dict[str, tuple[str, str]] = {
+    "vision_bundle.mjs": ("web/mediapipe/vision_bundle.mjs", f"{MEDIAPIPE_WEB_BASE_URL}/vision_bundle.mjs"),
+    "wasm/vision_wasm_internal.js": (
+        "web/mediapipe/wasm/vision_wasm_internal.js",
+        f"{MEDIAPIPE_WEB_BASE_URL}/wasm/vision_wasm_internal.js",
+    ),
+    "wasm/vision_wasm_internal.wasm": (
+        "web/mediapipe/wasm/vision_wasm_internal.wasm",
+        f"{MEDIAPIPE_WEB_BASE_URL}/wasm/vision_wasm_internal.wasm",
+    ),
+    "wasm/vision_wasm_nosimd_internal.js": (
+        "web/mediapipe/wasm/vision_wasm_nosimd_internal.js",
+        f"{MEDIAPIPE_WEB_BASE_URL}/wasm/vision_wasm_nosimd_internal.js",
+    ),
+    "wasm/vision_wasm_nosimd_internal.wasm": (
+        "web/mediapipe/wasm/vision_wasm_nosimd_internal.wasm",
+        f"{MEDIAPIPE_WEB_BASE_URL}/wasm/vision_wasm_nosimd_internal.wasm",
+    ),
+    "face_landmarker.task": ("face_landmarker.task", FACE_LANDMARKER_URL),
+    "pose_landmarker_lite.task": ("pose_landmarker_lite.task", POSE_LANDMARKER_URL),
+}
 BUFFALO_S_ZIP_URL = (
     "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_s.zip"
 )
@@ -85,6 +112,28 @@ def ensure_face_models(models_dir: Path = MODELS_DIR) -> tuple[Path, Path]:
                 flush=True,
             )
     return landmarker, embedder
+
+
+def ensure_pose_model(models_dir: Path = MODELS_DIR) -> Path:
+    """Ensure MediaPipe Pose Landmarker Lite (~5.5 MB)."""
+    return ensure_file("pose_landmarker_lite.task", POSE_LANDMARKER_URL, models_dir=models_dir)
+
+
+def ensure_phone_vision_asset(asset_name: str, *, models_dir: Path = MODELS_DIR) -> Path:
+    """Ensure a single allow-listed MediaPipe web JS/WASM/task asset is cached locally."""
+    spec = PHONE_VISION_ASSETS.get(asset_name)
+    if spec is None:
+        raise KeyError(f"Unknown phone vision asset: {asset_name}")
+    rel_path, url = spec
+    dest = models_dir / rel_path
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and dest.stat().st_size > 0:
+        return dest
+    data = _download_bytes(url, f"phone-vision/{asset_name}")
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(dest)
+    return dest
 
 
 def ensure_vad_model(models_dir: Path = MODELS_DIR) -> Path:

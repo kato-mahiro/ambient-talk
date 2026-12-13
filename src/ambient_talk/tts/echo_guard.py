@@ -88,10 +88,12 @@ class EchoGuard:
         memory_sec: float = 15.0,
         tail_guard_sec: float = 1.8,
         similarity_threshold: float = 0.68,
+        visual_mouth_drop: bool = False,
     ) -> None:
         self.memory_sec = memory_sec
         self.tail_guard_sec = tail_guard_sec
         self.similarity_threshold = similarity_threshold
+        self.visual_mouth_drop = visual_mouth_drop
         self._spoken: deque[_SpokenRecord] = deque(maxlen=30)
         self._ai_speaker_label: str | None = None
 
@@ -213,19 +215,18 @@ class EchoGuard:
                 similarity=sim,
             )
 
-        # 2. Visual check: while AI is actively speaking (or within 0.8s tail),
-        # drop unintelligible short fragments, partial overlaps, or audio from the learned AI
-        # speaker channel when nobody visible is moving their mouth.
-        # Do NOT drop long unrelated human sentences (e.g. off-axis human-to-human talk).
+        # 2. Secondary echo check while AI is actively speaking (or within 0.8s tail):
+        # Always drop garbled audio from a confirmed AI speaker label when nobody visible is
+        # speaking; only drop low-similarity/short fragments by mouth-motion when opted in.
         tight_tail = last_tts_ended_at > 0 and (ts - last_tts_ended_at) <= 0.8
-        if (ai_speaking or tight_tail) and faces and not anyone_talking:
+        if (ai_speaking or tight_tail) and not anyone_talking:
             norm_len = len(_normalize(raw_text))
             is_known_ai_spk = (
                 speaker_label is not None
                 and self._ai_speaker_label is not None
                 and speaker_label == self._ai_speaker_label
             )
-            if is_known_ai_spk or norm_len <= 10 or sim >= 0.30:
+            if is_known_ai_spk or (self.visual_mouth_drop and faces and (norm_len <= 10 or sim >= 0.30)):
                 return EchoCheckResult(
                     is_echo=True,
                     reason="no_visible_mouth_motion_during_tts",

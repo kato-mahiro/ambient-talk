@@ -268,16 +268,16 @@
   }
   .btn-row {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 8px;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 6px;
   }
   .ctl-btn {
-    padding: 9px 4px;
+    padding: 9px 2px;
     border-radius: 10px;
     border: 1px solid #30363d;
     background: #161b22;
     color: var(--text);
-    font-size: 12px;
+    font-size: 11px;
     font-weight: 600;
     cursor: pointer;
     text-align: center;
@@ -286,6 +286,39 @@
   .ctl-btn.active { background: #3b1d22; border-color: #f85149; color: #ffaba8; }
   .ctl-btn.sleep-on { background: #1d2633; border-color: #6e8a8a; color: #9ec0c0; }
   .ctl-btn.connected { background: #132c22; border-color: #2ea043; color: #7fe08f; }
+  .ctl-btn.cam-on { background: #132836; border-color: #39c5cf; color: #7ce8f0; }
+
+  .cam-pip {
+    display: none;
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 6px 3px 3px;
+    border-radius: 10px;
+    background: rgba(11, 14, 20, 0.85);
+    border: 1px solid #264852;
+    z-index: 3;
+  }
+  .cam-pip.visible { display: flex; }
+  #local-video {
+    width: 48px;
+    height: 36px;
+    border-radius: 7px;
+    object-fit: cover;
+    transform: scaleX(-1);
+    background: #000;
+  }
+  .cam-pip-text {
+    font-size: 10px;
+    color: #9be7ee;
+    max-width: 96px;
+    line-height: 1.25;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 </style>
 </head>
 <body>
@@ -312,6 +345,10 @@
   </div>
 
   <div id="face-wrap" class="face-wrap">
+    <div id="cam-pip" class="cam-pip">
+      <video id="local-video" autoplay playsinline muted></video>
+      <span id="cam-pip-text" class="cam-pip-text">準備中…</span>
+    </div>
     <canvas id="face-canvas" width="340" height="138"></canvas>
     <div class="face-meta">
       <span id="face-deco" class="face-deco"></span>
@@ -336,6 +373,7 @@
     </form>
     <div class="btn-row">
       <button id="btn-mute" class="ctl-btn" type="button">マイク ON</button>
+      <button id="btn-cam" class="ctl-btn" type="button">カメラ OFF</button>
       <button id="btn-stop" class="ctl-btn" type="button">音声停止</button>
       <button id="btn-mode" class="ctl-btn" type="button">SLEEP</button>
       <button id="btn-call" class="ctl-btn" type="button">接続</button>
@@ -378,10 +416,14 @@
     textForm: document.getElementById("text-form"),
     textInput: document.getElementById("text-input"),
     btnMute: document.getElementById("btn-mute"),
+    btnCam: document.getElementById("btn-cam"),
     btnStop: document.getElementById("btn-stop"),
     btnMode: document.getElementById("btn-mode"),
     btnCall: document.getElementById("btn-call"),
     remoteAudio: document.getElementById("remote-audio"),
+    camPip: document.getElementById("cam-pip"),
+    camPipText: document.getElementById("cam-pip-text"),
+    localVideo: document.getElementById("local-video"),
   };
 
   // ---- Face pixel-art renderer (mirrors src/ambient_talk/tui/face_art.py) ----
@@ -870,11 +912,329 @@
     updateConnIndicator();
   }
 
+  // ---- Local browser vision (MediaPipe Face + Pose Lite -> lightweight JSON context only) ----
+  let camEnabled = false;
+  let camStream = null;
+  let camLoopTimer = null;
+  let visionInitPromise = null;
+  let faceLandmarker = null;
+  let poseLandmarker = null;
+  let lastVisionTsMs = 0;
+  let lastPersonSeenAt = 0;
+  let prevFaceSizes = [];
+  let prevMouthScores = [];
+  let lastSentSceneSig = "";
+  let lastSentSceneAt = 0;
+
+  async function ensureVisionModels() {
+    if (faceLandmarker) return true;
+    if (visionInitPromise) return visionInitPromise;
+    visionInitPromise = (async () => {
+      els.camPipText.textContent = "モデル読込中…";
+      const mod = await import("/vision-assets/vision_bundle.mjs");
+      const vision = await mod.FilesetResolver.forVisionTasks("/vision-assets/wasm");
+
+      async function createFace(delegate) {
+        return mod.FaceLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: "/vision-assets/face_landmarker.task", delegate },
+          runningMode: "VIDEO",
+          numFaces: 3,
+          outputFaceBlendshapes: true,
+          outputFacialTransformationMatrixes: true,
+        });
+      }
+      async function createPose(delegate) {
+        return mod.PoseLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: "/vision-assets/pose_landmarker_lite.task", delegate },
+          runningMode: "VIDEO",
+          numPoses: 3,
+          minPoseDetectionConfidence: 0.45,
+          minPosePresenceConfidence: 0.45,
+          minTrackingConfidence: 0.45,
+        });
+      }
+
+      try {
+        faceLandmarker = await createFace("GPU");
+      } catch (_) {
+        faceLandmarker = await createFace("CPU");
+      }
+      try {
+        poseLandmarker = await createPose("GPU");
+      } catch (_) {
+        try { poseLandmarker = await createPose("CPU"); } catch (_) { poseLandmarker = null; }
+      }
+      return true;
+    })().catch((err) => {
+      visionInitPromise = null;
+      throw err;
+    });
+    return visionInitPromise;
+  }
+
+  function extractFaceYawPitch(matrixObj, landmarks) {
+    if (matrixObj && matrixObj.data && matrixObj.data.length >= 12) {
+      const d = matrixObj.data;
+      const fx = d[2], fy = d[6], fz = d[10];
+      const yaw = Math.atan2(fx, Math.abs(fz) + 1e-6) * (180 / Math.PI);
+      const pitch = Math.atan2(-fy, Math.hypot(fx, fz) + 1e-6) * (180 / Math.PI);
+      return [Math.round(yaw * 10) / 10, Math.round(pitch * 10) / 10];
+    }
+    if (landmarks && landmarks.length > 263) {
+      const le = landmarks[33], re = landmarks[263], nose = landmarks[1];
+      const midX = 0.5 * (le.x + re.x);
+      const span = Math.max(0.02, Math.abs(re.x - le.x));
+      const yaw = Math.max(-60, Math.min(60, ((nose.x - midX) / span) * 70));
+      return [Math.round(yaw * 10) / 10, 0];
+    }
+    return [0, 0];
+  }
+
+  function extractBlendMetrics(blendshapeObj) {
+    const scores = {};
+    if (blendshapeObj && blendshapeObj.categories) {
+      for (const c of blendshapeObj.categories) scores[c.categoryName] = c.score || 0;
+    }
+    const jaw = scores.jawOpen || 0;
+    const lip = (scores.mouthFunnel || 0) + (scores.mouthPucker || 0)
+      + 0.5 * ((scores.mouthLowerDownLeft || 0) + (scores.mouthLowerDownRight || 0))
+      + 0.5 * ((scores.mouthUpperUpLeft || 0) + (scores.mouthUpperUpRight || 0));
+    const mouthAct = jaw + 0.5 * lip;
+    const lLeft = 0.5 * ((scores.eyeLookOutLeft || 0) + (scores.eyeLookInRight || 0));
+    const lRight = 0.5 * ((scores.eyeLookInLeft || 0) + (scores.eyeLookOutRight || 0));
+    const lUp = 0.5 * ((scores.eyeLookUpLeft || 0) + (scores.eyeLookUpRight || 0));
+    const lDown = 0.5 * ((scores.eyeLookDownLeft || 0) + (scores.eyeLookDownRight || 0));
+    const gazeDev = Math.max(lLeft, lRight, lUp, lDown);
+    return [mouthAct, gazeDev];
+  }
+
+  function extractPose(lms) {
+    if (!lms || lms.length < 25) return null;
+    const vis = (lm) => (lm && typeof lm.visibility === "number" ? lm.visibility : 1.0);
+    const lSh = lms[11], rSh = lms[12];
+    if (vis(lSh) < 0.35 && vis(rSh) < 0.35) return null;
+    const cx = 0.5 * (lSh.x + rSh.x);
+    const shDx = lSh.x - rSh.x;
+    const shW = Math.abs(shDx);
+    const shY = 0.5 * (lSh.y + rSh.y);
+    const shZ = 0.5 * (lSh.z + rSh.z);
+    const shDz = lSh.z - rSh.z;
+    const distance = shW >= 0.27 ? "near" : (shW >= 0.13 ? "mid" : "far");
+
+    const nose = lms[0];
+    const noseVis = vis(nose);
+    let bodyFacing = "unknown";
+    if (shDx < -0.04 && (noseVis < 0.5 || nose.z > shZ + 0.05)) {
+      bodyFacing = "back";
+    } else {
+      const turn = shDz / Math.max(shW, 0.08);
+      if (turn >= 0.65) bodyFacing = "right";
+      else if (turn <= -0.65) bodyFacing = "left";
+      else if (shDx > 0.03) bodyFacing = "front";
+    }
+
+    let posture = "unknown";
+    const lHip = lms[23], rHip = lms[24];
+    const hipsVis = vis(lHip) >= 0.45 && vis(rHip) >= 0.45;
+    const hipY = 0.5 * (lHip.y + rHip.y);
+    const torsoH = Math.max(0.08, Math.abs(hipY - shY));
+    if (hipsVis && lms.length >= 27) {
+      const ks = [lms[25], lms[26]].filter((k) => vis(k) >= 0.45);
+      if (ks.length) {
+        const kneeY = ks.reduce((a, k) => a + k.y, 0) / ks.length;
+        const dy = kneeY - hipY;
+        if (dy >= torsoH * 0.65) posture = "standing";
+        else if (Math.abs(dy) <= torsoH * 0.45) posture = "sitting";
+      }
+    }
+    if (posture === "unknown" && noseVis >= 0.55 && (shZ - nose.z) >= 0.18 && distance === "near") {
+      posture = "leaning_in";
+    }
+
+    let gesture = "none";
+    for (const wIdx of [15, 16]) {
+      const w = lms[wIdx];
+      if (w && vis(w) >= 0.55 && w.y < shY - 0.08 && Math.hypot(w.x - cx, w.y - shY) >= 0.08) {
+        gesture = "hand_raised";
+        break;
+      }
+    }
+    return { x_norm: Math.max(0, Math.min(1, cx)), distance, body_facing: bodyFacing, posture, gesture };
+  }
+
+  function runVisionStep() {
+    if (!camEnabled || !faceLandmarker) return;
+    const video = els.localVideo;
+    if (!video || video.readyState < 2 || !video.videoWidth) return;
+
+    const nowMs = Math.max(Math.floor(performance.now()), lastVisionTsMs + 1);
+    lastVisionTsMs = nowMs;
+
+    let faceRes = null;
+    let poseRes = null;
+    try { faceRes = faceLandmarker.detectForVideo(video, nowMs); } catch (_) {}
+    if (poseLandmarker) {
+      try { poseRes = poseLandmarker.detectForVideo(video, nowMs); } catch (_) {}
+    }
+
+    const poses = (poseRes && poseRes.landmarks ? poseRes.landmarks : [])
+      .map(extractPose)
+      .filter(Boolean);
+    const usedPoses = new Set();
+    const people = [];
+    const nextSizes = [];
+    const nextMouths = [];
+
+    const faceList = (faceRes && faceRes.faceLandmarks) ? faceRes.faceLandmarks : [];
+    const blendList = (faceRes && faceRes.faceBlendshapes) ? faceRes.faceBlendshapes : [];
+    const matList = (faceRes && faceRes.facialTransformationMatrixes) ? faceRes.facialTransformationMatrixes : [];
+
+    for (let i = 0; i < faceList.length; i++) {
+      const lms = faceList[i];
+      let minX = 1, maxX = 0;
+      for (const lm of lms) {
+        if (lm.x < minX) minX = lm.x;
+        if (lm.x > maxX) maxX = lm.x;
+      }
+      const xNorm = Math.max(0, Math.min(1, 0.5 * (minX + maxX)));
+      const widthNorm = Math.max(0.01, maxX - minX);
+      const distance = widthNorm >= 0.22 ? "near" : (widthNorm >= 0.11 ? "mid" : "far");
+      const prevSz = prevFaceSizes[i];
+      const trend = prevSz
+        ? (widthNorm / prevSz >= 1.15 ? "approaching" : (widthNorm / prevSz <= 0.87 ? "leaving" : "steady"))
+        : "steady";
+      nextSizes.push(widthNorm);
+
+      const [yawDeg, pitchDeg] = extractFaceYawPitch(matList[i], lms);
+      const [mouthAct, gazeDev] = extractBlendMetrics(blendList[i]);
+      const prevM = prevMouthScores[i] ?? mouthAct;
+      const mouthMoving = Math.abs(mouthAct - prevM) >= 0.055 || mouthAct >= 0.24;
+      nextMouths.push(mouthAct);
+      const lookingAtCam = Math.abs(yawDeg) <= 22 && Math.abs(pitchDeg) <= 20 && gazeDev < 0.45;
+
+      let matchedPose = null;
+      let bestDx = 0.24, bestIdx = -1;
+      for (let j = 0; j < poses.length; j++) {
+        if (usedPoses.has(j)) continue;
+        const dx = Math.abs(poses[j].x_norm - xNorm);
+        if (dx < bestDx) { bestDx = dx; bestIdx = j; matchedPose = poses[j]; }
+      }
+      if (bestIdx >= 0) usedPoses.add(bestIdx);
+
+      people.push({
+        id: `person_${i + 1}`,
+        x_norm: Math.round(xNorm * 1000) / 1000,
+        distance,
+        distance_trend: trend,
+        yaw_deg: yawDeg,
+        pitch_deg: pitchDeg,
+        body_facing: matchedPose ? matchedPose.body_facing : "unknown",
+        looking_at_cam: lookingAtCam,
+        mouth_moving: mouthMoving,
+        posture: matchedPose ? matchedPose.posture : "unknown",
+        gesture: matchedPose ? matchedPose.gesture : "none",
+      });
+    }
+    prevFaceSizes = nextSizes;
+    prevMouthScores = nextMouths;
+
+    let extraIdx = people.length + 1;
+    for (let j = 0; j < poses.length; j++) {
+      if (usedPoses.has(j)) continue;
+      const p = poses[j];
+      people.push({
+        id: `person_${extraIdx++}`,
+        x_norm: Math.round(p.x_norm * 1000) / 1000,
+        distance: p.distance,
+        distance_trend: "steady",
+        face_facing: p.body_facing === "back" ? "away" : "unknown",
+        body_facing: p.body_facing,
+        looking_at_cam: false,
+        mouth_moving: false,
+        posture: p.posture,
+        gesture: p.gesture,
+      });
+    }
+
+    const nowWall = Date.now();
+    if (people.length > 0) lastPersonSeenAt = nowWall;
+    const secSince = people.length > 0 ? 0 : (lastPersonSeenAt > 0 ? (nowWall - lastPersonSeenAt) / 1000 : null);
+
+    const scene = {
+      source: "phone",
+      camera_active: true,
+      person_count: people.length,
+      seconds_since_last_person: secSince !== null ? Math.round(secSince * 10) / 10 : null,
+      people,
+    };
+
+    els.camPipText.textContent = people.length === 0
+      ? "無人"
+      : `${people.length}人${people.some((p) => p.looking_at_cam) ? "・注視" : ""}`;
+
+    // Send only lightweight JSON context when state meaningfully changed or every 2.0s
+    const sig = JSON.stringify(people.map((p) => [
+      p.distance, p.body_facing, p.looking_at_cam, p.mouth_moving, p.posture, p.gesture,
+      Math.round((p.yaw_deg || 0) / 15), Math.round((p.x_norm || 0.5) * 4),
+    ]));
+    if ((sig !== lastSentSceneSig && (nowWall - lastSentSceneAt) >= 450) || (nowWall - lastSentSceneAt) >= 2000) {
+      lastSentSceneSig = sig;
+      lastSentSceneAt = nowWall;
+      wsSend({ type: "visual_scene", scene });
+    }
+  }
+
+  async function startCameraVision() {
+    camEnabled = true;
+    els.btnCam.textContent = "カメラ準備…";
+    els.btnCam.classList.add("cam-on");
+    els.camPip.classList.add("visible");
+    try {
+      await ensureVisionModels();
+      if (!camEnabled) return;
+      camStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "user", width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 5, max: 10 } },
+        audio: false,
+      });
+      els.localVideo.srcObject = camStream;
+      await els.localVideo.play().catch(() => {});
+      els.btnCam.textContent = "カメラ ON";
+      els.camPipText.textContent = "認識中";
+      lastSentSceneSig = "";
+      lastSentSceneAt = 0;
+      if (camLoopTimer) clearInterval(camLoopTimer);
+      camLoopTimer = setInterval(runVisionStep, 320);
+    } catch (err) {
+      stopCameraVision(true);
+      els.liveStt.textContent = `カメラ初期化失敗: ${err.message || err}`;
+    }
+  }
+
+  function stopCameraVision(silent) {
+    camEnabled = false;
+    if (camLoopTimer) { clearInterval(camLoopTimer); camLoopTimer = null; }
+    if (camStream) {
+      camStream.getTracks().forEach((t) => t.stop());
+      camStream = null;
+    }
+    els.localVideo.srcObject = null;
+    els.camPip.classList.remove("visible");
+    els.btnCam.textContent = "カメラ OFF";
+    els.btnCam.classList.remove("cam-on");
+    if (!silent) {
+      wsSend({ type: "visual_scene", scene: { source: "phone", camera_active: false, person_count: 0, people: [] } });
+    }
+  }
+
   // ---- UI interactions ----
   els.btnConnect.addEventListener("click", () => startCall());
   els.btnCall.addEventListener("click", () => {
     if (wantCall) stopCall();
     else startCall();
+  });
+  els.btnCam.addEventListener("click", () => {
+    if (camEnabled) stopCameraVision(false);
+    else startCameraVision();
   });
   els.btnMute.addEventListener("click", () => {
     const next = !uiState.muted;
@@ -898,11 +1258,25 @@
     wsSend({ type: "text", text });
   });
 
+  let resumeCamOnVisible = false;
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && wantCall) {
-      requestWakeLock();
-      if (!pc || pc.connectionState === "failed" || pc.connectionState === "closed") {
-        startCall();
+    if (document.visibilityState === "hidden") {
+      if (camEnabled) {
+        resumeCamOnVisible = true;
+        stopCameraVision(false);
+      }
+      return;
+    }
+    if (document.visibilityState === "visible") {
+      if (wantCall) {
+        requestWakeLock();
+        if (!pc || pc.connectionState === "failed" || pc.connectionState === "closed") {
+          startCall();
+        }
+      }
+      if (resumeCamOnVisible) {
+        resumeCamOnVisible = false;
+        startCameraVision();
       }
     }
   });

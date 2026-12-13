@@ -125,7 +125,7 @@ flowchart LR
 | 役割 | 使うもの |
 |---|---|
 | 音声認識 (STT) | [Soniox](https://soniox.com) リアルタイム（話者分離付き）＋ SudachiPy のひらがな読み |
-| 顔・口の認識 | MediaPipe + InsightFace (MobileFaceNet) による顔 ID、LR-ASD (ONNX) による発話者判定（任意） |
+| 視覚認識（ローカル） | MediaPipe Face + Pose Landmarker Lite による距離・向き・姿勢・視線・口動き・複数人位置関係（`VisualScene`）、任意で顔 ID / LR-ASD ONNX |
 | 頭脳・裏エージェント | Claude Code CLI（`claude`）および任意の ACP 対応エージェント（`agy acp` / `opencode acp` / `gemini --acp` 等） |
 | 音声合成 (TTS) | Vercel AI Gateway（ElevenLabs Flash v2.5）またはローカル Supertonic / Kokoro / VOICEVOX |
 | エコー対策 | macOS: CoreAudio `VoiceProcessingIO`（自動有効） / Linux: PipeWire WebRTC AEC / スマホ: WebRTC ハードウェア AEC ＋ アプリ側 `EchoGuard` |
@@ -153,8 +153,9 @@ uv run ambient-talk run --phone --phone-port 8443
 
 1. PC ターミナルにワンタイムトークン付き URL の **QR コード** が表示されます（既存の `tailscale serve` ポートは避けて一時公開し、`Ctrl+C` 終了時に自動解除されます）。
 2. スマホで QR を読み取り、画面の **「通話をつなぐ（スピーカーフォン）」** をタップすると双方向音声が開始します。
-3. スマホ画面では PC の `--face` と同じドット絵の表情・ライブ文字起こし・会話ログを見ながら、**声での会話／承認**に加え、**許可・拒否ボタンのタップ・テキスト送信・マイクミュート・音声停止（割り込み）・SLEEP 切替** が行えます。
-4. 通話中は Screen Wake Lock で画面スリープを防ぎ、回線瞬断時は自動再接続します。同時接続は 1 台までに制限され、トークン不一致のアクセスはすべて拒否されます。
+3. スマホ画面では PC の `--face` と同じドット絵の表情・ライブ文字起こし・会話ログを見ながら、**声での会話／承認**に加え、**許可・拒否ボタンのタップ・テキスト送信・マイクミュート・カメラ ON/OFF・音声停止（割り込み）・SLEEP 切替** が行えます。
+4. **ローカル視覚認識（カメラ ON 時のみ・既定 OFF）**: スマホブラウザ内で MediaPipe Face + Pose（Lite）をローカル実行し、**生映像は一切送らず軽量なシーンコンテキスト JSON（距離・向き・姿勢・2人の向き合い等）だけ**を母艦 LLM へ送信します（モデル・WASM は母艦から同一オリジン配信＋ブラウザキャッシュ）。
+5. 通話中は Screen Wake Lock で画面スリープを防ぎ、回線瞬断時は自動再接続します。同時接続は 1 台までに制限され、トークン不一致のアクセスはすべて拒否されます。
 
 ---
 
