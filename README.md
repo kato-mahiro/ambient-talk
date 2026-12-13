@@ -119,16 +119,42 @@ flowchart LR
     Orch --> DB[(MySQL 8<br/>発話ログ)]
     Sub -.db-search.-> DB
     Orch --> UI[Textual TUI / --face 表情画面]
+    Phone[スマホブラウザ --phone<br/>Tailscale HTTPS + WebRTC] <-->|双方向音声 + Face UI| Orch
 ```
 
 | 役割 | 使うもの |
 |---|---|
 | 音声認識 (STT) | [Soniox](https://soniox.com) リアルタイム（話者分離付き）＋ SudachiPy のひらがな読み |
-| 顔・口の認識 | MediaPipe + InsightFace (MobileFaceNet) による顔 ID、LR-ASD (ONNX) による発話者判定 |
+| 顔・口の認識 | MediaPipe + InsightFace (MobileFaceNet) による顔 ID、LR-ASD (ONNX) による発話者判定（任意） |
 | 頭脳・裏エージェント | Claude Code CLI（`claude`）および任意の ACP 対応エージェント（`agy acp` / `opencode acp` / `gemini --acp` 等） |
 | 音声合成 (TTS) | Vercel AI Gateway（ElevenLabs Flash v2.5）またはローカル Supertonic / Kokoro / VOICEVOX |
-| エコー対策 | macOS: CoreAudio `VoiceProcessingIO`（自動有効） / Linux: PipeWire WebRTC AEC ＋ アプリ側 `EchoGuard` |
+| エコー対策 | macOS: CoreAudio `VoiceProcessingIO`（自動有効） / Linux: PipeWire WebRTC AEC / スマホ: WebRTC ハードウェア AEC ＋ アプリ側 `EchoGuard` |
+| スマホ接続（`--phone`） | Tailscale Serve（自動 HTTPS）＋ WebRTC（`aiortc`）双方向音声 ＋ モバイル Face Web UI（QR 接続・ワンタイムトークン認証） |
 | ログ・診断 | MySQL 8（ngram 全文検索）＋ ローテーション付き構造化ターンログ（`logs/turns.jsonl`） |
+
+---
+
+## スマホから対話する（`--phone`）
+
+PC のマイク・スピーカーを使わず、**Android / iPhone のスピーカーフォンとブラウザ画面**から `ambient-talk` と対話できます（外出先からも接続可能）。
+
+### 前提
+- PC とスマホの両方が同じ [Tailscale](https://tailscale.com) ネットワーク（tailnet）に接続されていること
+- Tailscale 管理画面（DNS 設定）で **MagicDNS** と **HTTPS Certificates** が有効になっていること
+
+### 使い方
+```bash
+# 専用 HTTPS ポート（既定: 8443 から空きポート自動選択）で起動し、QR コードを表示
+uv run ambient-talk run --phone
+
+# ポートを明示する場合
+uv run ambient-talk run --phone --phone-port 8443
+```
+
+1. PC ターミナルにワンタイムトークン付き URL の **QR コード** が表示されます（既存の `tailscale serve` ポートは避けて一時公開し、`Ctrl+C` 終了時に自動解除されます）。
+2. スマホで QR を読み取り、画面の **「通話をつなぐ（スピーカーフォン）」** をタップすると双方向音声が開始します。
+3. スマホ画面では PC の `--face` と同じドット絵の表情・ライブ文字起こし・会話ログを見ながら、**声での会話／承認**に加え、**許可・拒否ボタンのタップ・テキスト送信・マイクミュート・音声停止（割り込み）・SLEEP 切替** が行えます。
+4. 通話中は Screen Wake Lock で画面スリープを防ぎ、回線瞬断時は自動再接続します。同時接続は 1 台までに制限され、トークン不一致のアクセスはすべて拒否されます。
 
 ---
 
@@ -139,7 +165,7 @@ flowchart LR
 - **Python**: 3.12（`>=3.12,<3.13`）と [uv](https://docs.astral.sh/uv/)
 - **エージェント CLI**: 利用したいものいずれか 1 つ以上（`claude` / `agy` / `opencode` / `gemini` 等、ログイン済み）
 - **API キー**: Soniox（音声認識）、Vercel AI Gateway（クラウド TTS・返答待ち相槌判定用。ローカル TTS のみなら任意）
-- **任意**: Docker + Docker Compose（MySQL 8 発話ログ保存用）、Web カメラ（`--no-camera` で省略可）
+- **任意**: Docker + Docker Compose（MySQL 8 発話ログ保存用）、Web カメラ（`--no-camera` で省略可）、Tailscale（`--phone` でスマホ接続する場合）
 
 ### セットアップ手順
 
@@ -229,7 +255,7 @@ pactl list short sources | grep ambient_aec_source
 ### サブコマンド一覧
 | コマンド | 用途 |
 |---|---|
-| `ambient-talk run` | 本体起動（`--face`, `--agent`, `--main-agent`, `--sub-agent`, `--model`, `--sub-model`, `--trust-agent`, `-C/--dir`, `--no-camera`, `--no-mic`, `--session`, `--new-session`, `--device`, `--camera`, `--workspace`） |
+| `ambient-talk run` | 本体起動（`--face`, `--phone`, `--phone-port`, `--agent`, `--main-agent`, `--sub-agent`, `--model`, `--sub-model`, `--trust-agent`, `-C/--dir`, `--no-camera`, `--no-mic`, `--session`, `--new-session`, `--device`, `--camera`, `--workspace`） |
 | `ambient-talk check` | 環境・API・AEC・エージェント実行ファイル・ACP 起動設定の一括チェック（`--skip-claude` 対応） |
 | `ambient-talk diag-turns` | 直近ターンの遅延・エコー・バージイン・エラー診断（`--last 10`, `--errors`, `--type turn\|barge_in\|tts_synth`, `--outcome ...`, `--json`, `--fixture`） |
 | `ambient-talk db-recent` / `db-search` | MySQL 発話ログの直近取得（`--minutes 10`）および ngram 全文検索 |
@@ -265,10 +291,12 @@ pactl list short sources | grep ambient_aec_source
 ## 主な機能
 
 - **自律応答と聞き流し**: 呼びかけ・質問・直前会話の続きにだけ `<speak>` で答え、雑談や独り言は `<silent/>` で聞き流します。後から「さっきの話どう思う？」と振られても直前の内容を踏まえて返答できます。
-- **裏サブエージェントと継続セッション**: 重い調査や実装は `<dispatch_task>` で裏エージェントへ委譲し、完了したら静かなタイミングを見計らって声で報告します。「さっきの続きでテストも足して」のような追加依頼は `<dispatch_task resume="t01">` で前回の文脈を引き継いで続行できます。
-- **音声・キーボード承認フロー**: 通常の読み書きは自動実行し、削除・`sudo`・`git push`・外部送信・機密ファイル編集などは声（「いいよ」「だめ」）または `Ctrl+Y` / `Ctrl+N` で確認を取ります。`rm -rf /` 等の致命的破壊操作は常に拒否します。
+- **複数話者・背景ラジオ対策**: 話者ごとに発話終了・応答待機タイマーを分離し、裏でラジオやテレビが鳴り続けていてもユーザーへの応答が詰まりません。連続して聞き流された話者は背景話者として自動フィルタし、名前を呼びかけた瞬間に即時解除します。
+- **スマホブリッジ（`--phone`）**: Tailscale Serve の自動 HTTPS と WebRTC 音声により、Android / iPhone のスピーカーフォン＋ブラウザ版 Face UI から外出先でも対話できます。
+- **裏サブエージェントと自然な完了報告**: 重い調査や実装は `<dispatch_task>` で裏エージェントへ委譲します。会話が続いている間は静かになったタイミングでそのまま報告し、長い沈黙のあとだけ先に確認してから報告します。追加依頼は `<dispatch_task resume="t01">` で前回の文脈を引き継いで続行できます。
+- **目的付きの承認フロー（声・キーボード・スマホ）**: 通常の読み取り・検索は自動実行し、削除・`sudo`・`git push`・外部送信・保護対象ファイル編集などは「何のためにどんな操作が必要か」を自然な言葉で説明したうえで、声（「いいよ」「だめ」）・`Ctrl+Y` / `Ctrl+N`・スマホ画面タップで確認を取ります。`rm -rf /` 等の致命的破壊操作は常に拒否します。
 - **割り込み停止（バージイン）**: オーナーが話し出すと STT 途中結果の時点で TTS と生成を即停止し、相槌と自己発話エコーは無視します。中断時にどこまで読み上げたかも記録し、次の返答へ自然に繋ぎます。
-- **自動スリープ**: 一定時間無音なら SLEEP に移行して STT 課金を停止し、呼びかけ語または `Ctrl+M` で復帰します。
+- **自動スリープ**: 一定時間無音なら SLEEP に移行して STT 課金を停止し、呼びかけ語・`Ctrl+M`・スマホ画面の SLEEP ボタンで復帰します。
 
 ---
 
@@ -291,6 +319,7 @@ uv run ruff check .
 | 応答が聞き流し扱い・無音になる | `diag-turns --errors --last 10` でエージェント認証エラーやプロトコル異常を確認 |
 | 声が出ない / TTS エラー | `AI_GATEWAY_API_KEY` を確認するか、`tts-test --backend kokoro --no-play` 等でローカル TTS を切り分け |
 | カメラが開かない | `--camera N` や `cam-test` で確認。カメラ不要なら `--no-camera` |
+| `--phone` が起動できない / スマホでマイクが使えない | Tailscale がログイン済みか、管理画面で MagicDNS と HTTPS Certificates が有効か確認。ポート競合時は `--phone-port` で空きポートを指定 |
 | ログの場所 | `logs/ambient-talk.log`（アプリログ）、`logs/turns.jsonl`（構造化ターン診断ログ） |
 
 ## セキュリティ・プライバシー
