@@ -160,34 +160,43 @@ def test_floor_quiet_conditions():
     o.claude_main.busy = True
     assert not o._floor_is_quiet(4.0, now)
     o.claude_main.busy = False
-    o._pending_by_speaker["S1"] = ("あとさ", 0, now, "RESPOND", None)  # WAIT_MORE
+    o._pending_by_speaker["S1"] = ("あとさ", 0, now, "RESPOND")  # WAIT_MORE
     assert not o._floor_is_quiet(4.0, now)
     o._pending_by_speaker.clear()
     o._turn_active = True
     assert not o._floor_is_quiet(4.0, now)
 
 
-def test_arbiter_offers_only_after_silence_then_reports_on_allow():
+def test_arbiter_offers_after_long_silence_and_reports_directly_during_dialogue():
     async def run():
-        o = _orch()
+        o = _orch(report_offer_approval_grace_sec=0.0, report_direct_after_dialogue_sec=60.0)
         o._reports.add(_task("t01", "ログのまとめ"))
         o._reports.add(_task("t02", "人物トラッカーの試作"))
         now = time.monotonic()
-        o._last_ai_reply_ts = now - 1.0  # AI spoke 1s ago -> no offer yet
+        o._last_ai_reply_ts = now - 1.0  # AI spoke 1s ago -> wait for current turn to finish
         await o._arbiter_tick(now)
         assert o.tts.spoken == []
-        o._last_ai_reply_ts = now - 10.0
+        assert o.reported_calls == []
+
+        # Long silence (120s since last AI reply), even if ambient listen-through utterances
+        # occurred recently (bumping _last_user_utterance_ts) -> still ask before speaking!
+        o._last_ai_reply_ts = now - 120.0
+        o._last_user_utterance_ts = now - 10.0
         await o._arbiter_tick(now)
         assert len(o.tts.spoken) == 1 and "ログのまとめ" in o.tts.spoken[0]
         assert o.reported_calls == []  # nothing narrated before consent
         # Second report waits while the first offer is open.
-        await o._arbiter_tick(time.monotonic() + 1)
+        await o._arbiter_tick(now + 1)
         assert len(o.tts.spoken) == 1
         consumed = await o._handle_report_offer_reply("S1", "いいよ", [], is_manual=False)
         assert consumed and o.reported_calls == [("t01", True)]
-        # Next report gets its own offer after the next quiet stretch.
-        await o._arbiter_tick(time.monotonic() + 30)
-        assert len(o.tts.spoken) == 2 and "人物トラッカー" in o.tts.spoken[1]
+
+        # Ongoing conversation (10s since last dialogue, quiet for >=4s) -> report directly without asking
+        t2_now = time.monotonic() + 30
+        o._last_ai_reply_ts = t2_now - 10.0
+        await o._arbiter_tick(t2_now)
+        assert o.reported_calls == [("t01", True), ("t02", True)]
+        assert len(o.tts.spoken) == 1  # no second offer needed
 
     asyncio.run(run())
 
@@ -307,5 +316,69 @@ def test_offer_disabled_reports_directly_after_silence():
         o._reports.add(_task())
         await o._arbiter_tick(time.monotonic() + 10)
         assert o.tts.spoken == [] and o.reported_calls == [("t01", False)]
+
+    asyncio.run(run())
+
+
+def test_permission_prompt_uses_main_agent_with_task_goal_and_fallback():
+    from ambient_talk.agents.protocol import ClaudeTurnResult
+
+    async def run():
+        o = _orch(permission_prompt_silence_sec=0.0, permission_prompt_max_wait_sec=5.0)
+        captured: list[str] = []
+
+        async def fake_send(prompt: str, *, silent_mode: bool = False, on_speak=None):
+            captured.append(prompt)
+            msg = "おんせいにんしきの ちょうさで、はぎんぐふぇいすから じょうほうを とる すくりぷとを うごかしても いい？"
+            if on_speak:
+                await on_speak(msg)
+            return ClaudeTurnResult(session_id="s1", full_text=f"<speak>{msg}</speak>", spoken_segments=[msg])
+
+        o.claude_main = SimpleNamespace(busy=False, send=fake_send)
+        loop = asyncio.get_running_loop()
+        req = PermissionRequest(
+            request_id="r-llm",
+            task_id="t02",
+            tool_name="acp:execute",
+            tool_input={"code": "fetch('https://huggingface.co/api/models')"},
+            reason="外部ツール実行 (acp:execute)",
+            spoken_summary="すくりぷとを じっこう しても いい？",
+            detail="acp:execute: fetch huggingface",
+            future=loop.create_future(),
+            task_goal="日本語ローカル音声認識モデルの比較調査",
+        )
+        o._pending_permissions.append(req)
+        await o._speak_permission_prompt_when_free(req)
+
+        assert len(captured) == 1
+        assert "[PERMISSION_REQUEST]" in captured[0]
+        assert "日本語ローカル音声認識モデルの比較調査" in captured[0]
+        assert "huggingface.co" in captured[0]
+        assert "はぎんぐふぇいす" in o.tts.spoken[-1]
+        assert "r-llm" in o._spoken_permission_ids
+        assert o._ai_dialogue_history and "はぎんぐふぇいす" in o._ai_dialogue_history[-1]["text"]
+        assert "目的: 日本語ローカル音声認識モデルの比較調査" in o._permission_prompt_block()
+
+        # Fallback to short local summary if main agent fails
+        async def failing_send(prompt: str, *, silent_mode: bool = False, on_speak=None):
+            raise RuntimeError("boom")
+
+        o._pending_permissions.clear()
+        o.claude_main = SimpleNamespace(busy=False, send=failing_send)
+        req2 = PermissionRequest(
+            request_id="r-fb",
+            task_id="t03",
+            tool_name="acp:execute",
+            tool_input={"code": "x"},
+            reason="外部ツール実行 (acp:execute)",
+            spoken_summary="すくりぷとを じっこう しても いい？",
+            detail="acp:execute: x",
+            future=loop.create_future(),
+            task_goal="テスト",
+        )
+        o._pending_permissions.append(req2)
+        await o._speak_permission_prompt_when_free(req2)
+        assert "すくりぷとを じっこう しても いい？" in o.tts.spoken[-1]
+        assert "r-fb" in o._spoken_permission_ids
 
     asyncio.run(run())

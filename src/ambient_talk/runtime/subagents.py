@@ -41,17 +41,12 @@ class SubagentMixin:
                     continue
                 if self._is_duplicate_dispatch(spec.goal, resume_task_id=resume_id):
                     continue
-                self_mod = self._is_self_modification_goal(spec.goal) or (
-                    parent_task is not None and self._is_self_modification_goal(parent_task.goal)
-                )
                 confirm_goal = (
                     f"{resume_id} の継続: {spec.goal}"
                     if parent_task is not None
                     else spec.goal
                 )
-                if not await self._confirm_subagent_action(
-                    "start", confirm_goal, self_modification=self_mod
-                ):
+                if not await self._confirm_subagent_action("start", confirm_goal):
                     self._log(f"  [DISPATCH SKIP] 確認が取れないため起動しません: {spec.goal[:60]}")
                     continue
                 task = self.opus_manager.dispatch(

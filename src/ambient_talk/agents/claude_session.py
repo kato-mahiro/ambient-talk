@@ -28,6 +28,7 @@ from .protocol import (
     extract_speak_segments,
 )
 
+
 def _is_valid_uuid(value: str) -> bool:
     try:
         uuid.UUID(value)
@@ -110,8 +111,8 @@ class ClaudeMainSession:
     Keeps the `claude` subprocess alive via `--input-format stream-json --output-format stream-json`
     so every turn avoids Node/CLI startup overhead (~2-3s saved per reply) while retaining full
     conversational context and prompt caching. Supports reusing a fixed/saved session across
-    restarts via `--session-id` / `--resume` with `--system-prompt-snapshot off` inside a
-    dedicated workspace directory (`cwd`) whose `CLAUDE.md` is automatically loaded.
+    restarts via `--session-id` / `--resume` with `--system-prompt-snapshot off` inside the
+    configured working directory (`cwd`).
     """
 
     def __init__(

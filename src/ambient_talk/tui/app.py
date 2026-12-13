@@ -1,8 +1,8 @@
 """Mechanical debug & monitoring TUI built with Textual.
 
 Focuses on clear operational visibility:
-- Braille spinners showing live liveness, Jev, Main Claude (Haiku), and Background Opus tasks
-- Live interim STT transcript bar + full scrollable log of transcripts, Jev scores, and <speak> outputs
+- Braille spinners showing live liveness, Main agent, and Background tasks
+- Live interim STT transcript bar + full scrollable log of transcripts and <speak> outputs
 - Side panels for camera face/gaze/mouth state and background Opus task progress
 - Bottom text input bar to inject simulated utterances for fast debugging
 """
@@ -115,8 +115,6 @@ class AmbientDebugApp(App[None]):
         Binding("ctrl+s", "barge_in", "TTS停止"),
         Binding("ctrl+y", "approve_perm", "承認"),
         Binding("ctrl+n", "deny_perm", "拒否"),
-        Binding("ctrl+up", "raise_addr", "話しかけ+"),
-        Binding("ctrl+down", "lower_addr", "話しかけ-"),
         Binding("ctrl+right", "raise_asd", "ASD閾値+"),
         Binding("ctrl+left", "lower_asd", "ASD閾値-"),
         Binding("ctrl+q", "quit", "終了"),
@@ -128,7 +126,6 @@ class AmbientDebugApp(App[None]):
         *,
         use_camera: bool = True,
         use_mic: bool = True,
-        use_jev: bool | None = None,
         workspace_dir: str | Path | None = None,
         work_dir: str | Path | None = None,
         response_style: ResponseStyle | None = None,
@@ -145,7 +142,6 @@ class AmbientDebugApp(App[None]):
             settings,
             use_camera=use_camera,
             use_mic=use_mic,
-            use_jev=use_jev,
             workspace_dir=workspace_dir,
             work_dir=work_dir,
             response_style=response_style,
@@ -241,8 +237,6 @@ class AmbientDebugApp(App[None]):
         elif st.claude_main_busy:
             main_lbl = st.main_agent_label or self.orchestrator.main_model_label
             activity = f"{spin} MAIN:{main_lbl}生成中"
-        elif st.jev_busy:
-            activity = f"{spin} JEV:判定中"
         elif st.tts_speaking:
             activity = f"{spin} TTS:発話中"
         elif running_sub > 0:
@@ -261,10 +255,9 @@ class AmbientDebugApp(App[None]):
                 _dot(st.mysql_connected, "DB"),
             ]
         )
-        route = f"JEV(addr>={st.address_threshold:.2f})" if st.use_jev else "DIRECT(Claude判定)"
         dir_lbl = st.work_dir_name or getattr(self.orchestrator, "work_dir_name", "")
         dir_part = f"  |  📁 {dir_lbl}" if dir_lbl else ""
-        bar = f"{mode_str}  |  {activity}  |  {conns}  |  {route}{dir_part}"
+        bar = f"{mode_str}  |  {activity}  |  {conns}{dir_part}"
         self.query_one("#status-bar", Static).update(bar)
 
     def _render_faces_panel(self, st: StatusSnapshot) -> None:
@@ -345,12 +338,6 @@ class AmbientDebugApp(App[None]):
             await self.orchestrator._resolve_subagent_confirm(False, source="key:ctrl+n")
             return
         await self.orchestrator.resolve_permission(False, source="key:ctrl+n", speak_ack=True)
-
-    def action_raise_addr(self) -> None:
-        self.orchestrator.adjust_address_threshold(+0.05)
-
-    def action_lower_addr(self) -> None:
-        self.orchestrator.adjust_address_threshold(-0.05)
 
     def action_raise_asd(self) -> None:
         self.orchestrator.adjust_asd_threshold(+0.2)

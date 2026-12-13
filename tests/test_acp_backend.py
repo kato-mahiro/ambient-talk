@@ -190,7 +190,7 @@ def _orch(tmp_path, **kw):
         claude_workspace_dir=str(tmp_path / "ws"),
         **kw,
     )
-    return AmbientOrchestrator(settings, use_camera=False, use_mic=False, use_jev=False)
+    return AmbientOrchestrator(settings, use_camera=False, use_mic=False)
 
 
 def test_default_backend_stays_claude(tmp_path):
@@ -295,7 +295,13 @@ def test_main_session_streams_speak_and_persists(tmp_path, monkeypatch):
 
 
 def test_main_session_resumes_saved_session(tmp_path, monkeypatch):
-    (tmp_path / "session-acp.json").write_text(json.dumps({"session_id": "s1", "command": FAKE_CMD}), encoding="utf-8")
+    # Pre-seed a saved session whose instructions_hash already matches -> no redundant resend.
+    probe, _ = _main_session(tmp_path, monkeypatch, "main")
+    matching_hash = probe._instructions_hash()
+    (tmp_path / "session-acp.json").write_text(
+        json.dumps({"session_id": "s1", "command": FAKE_CMD, "instructions_hash": matching_hash}),
+        encoding="utf-8",
+    )
 
     async def run():
         sess, log = _main_session(tmp_path, monkeypatch, "main")
@@ -308,8 +314,35 @@ def test_main_session_resumes_saved_session(tmp_path, monkeypatch):
     assert any(m.get("method") == "session/load" for m in msgs)
     assert not any(m.get("method") == "session/new" for m in msgs)
     prompts = [m["params"]["prompt"][0]["text"] for m in msgs if m.get("method") == "session/prompt"]
-    assert prompts == ["続き"]  # resumed session already has the instructions
+    assert prompts == ["続き"]  # resumed session already has matching instructions
     assert "過去の履歴" not in r.full_text  # replayed history is not part of the reply
+
+
+def test_main_session_resends_instructions_when_prompt_changed(tmp_path, monkeypatch):
+    # Legacy or stale saved session (different/missing instructions_hash) must re-inject updated instructions.
+    (tmp_path / "session-acp.json").write_text(
+        json.dumps({"session_id": "s1", "command": FAKE_CMD, "instructions_hash": "oldhash"}),
+        encoding="utf-8",
+    )
+
+    async def run():
+        sess, log = _main_session(tmp_path, monkeypatch, "main")
+        await sess.send("ひらがなテスト")
+        await sess.send("二回目")
+        await sess.close()
+        return sess, log
+
+    sess, log = asyncio.run(run())
+    msgs = _logged(log)
+    assert any(m.get("method") == "session/load" for m in msgs)
+    assert not any(m.get("method") == "session/new" for m in msgs)
+    prompts = [m["params"]["prompt"][0]["text"] for m in msgs if m.get("method") == "session/prompt"]
+    assert prompts[0].startswith("<instructions>\n※システム指示・応答方針が更新されました。")
+    assert "SYSTEM-RULES" in prompts[0]
+    assert prompts[0].endswith("ひらがなテスト")
+    assert prompts[1] == "二回目"
+    saved = json.loads((tmp_path / "session-acp.json").read_text(encoding="utf-8"))
+    assert saved["instructions_hash"] == sess._instructions_hash()
 
 
 def test_main_session_falls_back_to_new_when_load_fails(tmp_path, monkeypatch):

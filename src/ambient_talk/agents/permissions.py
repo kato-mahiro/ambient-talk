@@ -30,6 +30,7 @@ class PermissionRequest:
     spoken_summary: str
     detail: str
     future: asyncio.Future[bool] = field(repr=False)
+    task_goal: str = ""
 
 
 # Hard-blocked catastrophic commands (never allow even with prompt)
@@ -227,10 +228,17 @@ def _classify_tool_permission_inner(
     if any(hint in lower_name for hint in _READ_ONLY_MCP_HINTS):
         return PermissionDecision("allow", "read-only external tool", "", tool_name)
 
+    if tool_name == "acp:execute":
+        spoken = "すくりぷとを じっこう しても いい？"
+    elif tool_name.startswith("acp:") or len(tool_name) > 20 or " " in tool_name:
+        spoken = "がいぶ つーるを じっこう しても いい？"
+    else:
+        spoken = f"{tool_name} つーるを じっこう しても いい？"
+
     return PermissionDecision(
         "ask",
         f"外部ツール実行 ({tool_name})",
-        f"{tool_name} ツールを実行してもいい？",
+        spoken,
         f"{tool_name}: {_short_label(str(tool_input), 100)}",
     )
 

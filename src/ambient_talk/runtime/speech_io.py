@@ -59,20 +59,37 @@ class SpeechIoMixin:
             return False
         return self._has_owner_face(faces, mouth_moving=True)
 
+    def _last_partial_for_speakers(self, speakers: set[str] | None = None) -> float:
+        """Return latest partial timestamp for the target speakers (falling back to global)."""
+        by_spk: dict[str, float] = getattr(self, "_last_partial_by_speaker", {})
+        if speakers and by_spk:
+            matched = [by_spk[s] for s in speakers if s in by_spk]
+            if matched:
+                return max(matched)
+        return float(getattr(self, "_last_partial_ts", 0.0) or 0.0)
+
     async def _flush_endpoint_after_quiet(self) -> None:
         hold = max(0.05, float(getattr(self.settings, "stt_endpoint_hold_sec", 0.9)))
         max_hold = max(hold, float(getattr(self.settings, "stt_endpoint_hold_max_sec", 6.0)))
         deadline = self._endpoint_hold_started_ts + max_hold
+        bg_spks: set[str] = getattr(self, "_background_speakers", set())
         try:
             while not self._stopped:
-                quiet = time.monotonic() - self._last_partial_ts
+                buffered_spks = {s for s, _ in self._endpoint_hold_segs}
+                non_bg = buffered_spks - bg_spks
+                watched = non_bg if non_bg else buffered_spks
+                last_ts = self._last_partial_for_speakers(watched)
+                quiet = time.monotonic() - last_ts
                 if (quiet >= hold and not self._owner_visibly_speaking()) or time.monotonic() >= deadline:
                     break
                 await asyncio.sleep(min(0.1, max(0.02, hold - quiet if quiet < hold else 0.1)))
         except asyncio.CancelledError:
             return
         segs = self._endpoint_hold_segs
-        quiet_for = time.monotonic() - self._last_partial_ts
+        buffered_spks = {s for s, _ in segs}
+        non_bg = buffered_spks - bg_spks
+        last_ts = self._last_partial_for_speakers(non_bg if non_bg else buffered_spks)
+        quiet_for = time.monotonic() - last_ts
         self._endpoint_hold_segs = []
         self._endpoint_hold_started_ts = 0.0
         self._endpoint_hold_task = None
@@ -87,15 +104,26 @@ class SpeechIoMixin:
         merge = bool(getattr(self.settings, "stt_merge_endpoint_segments", True))
         enqueued = 0
         if merge:
-            merged_spk = kept[0][0]
-            merged_text = " ".join(txt for _, txt in kept if txt).strip()
-            if merged_text:
-                self._utterance_queue.put_nowait((merged_spk, merged_text, False, None, None))
-                self._stt_enqueue_times.append(now_enq)
-                enqueued = 1
+            # Merge consecutive segments of the SAME speaker only so distinct speakers (e.g.
+            # background radio S1 vs. owner S2) are never squashed into one speaker label.
+            grouped: list[tuple[str, list[str]]] = []
+            for spk, txt in kept:
+                cleaned = (txt or "").strip()
+                if not cleaned:
+                    continue
+                if grouped and grouped[-1][0] == spk:
+                    grouped[-1][1].append(cleaned)
+                else:
+                    grouped.append((spk, [cleaned]))
+            for spk, parts in grouped:
+                merged_text = " ".join(parts).strip()
+                if merged_text:
+                    self._utterance_queue.put_nowait((spk, merged_text, False, None))
+                    self._stt_enqueue_times.append(now_enq)
+                    enqueued += 1
         else:
             for spk, txt in kept:
-                self._utterance_queue.put_nowait((spk, txt, False, None, None))
+                self._utterance_queue.put_nowait((spk, txt, False, None))
                 self._stt_enqueue_times.append(now_enq)
                 enqueued += 1
         self._log(
@@ -103,15 +131,16 @@ class SpeechIoMixin:
             f"raw_segs={len(kept)} enqueued={enqueued} q_depth={self._utterance_queue.qsize()}"
         )
 
-    async def _wait_for_owner_quiet(self) -> None:
-        """Hold the first spoken segment while the owner is still talking (partials arriving)."""
+    async def _wait_for_owner_quiet(self, speaker: str | None = None) -> None:
+        """Hold the first spoken segment while the speaking user is still talking (ignore other/radio speakers)."""
         quiet_sec = float(getattr(self.settings, "stt_speak_quiet_sec", 0.6))
         max_wait = float(getattr(self.settings, "stt_speak_max_wait_sec", 5.0))
         if quiet_sec <= 0 or max_wait <= 0:
             return
+        watched = {speaker} if speaker else None
         deadline = time.monotonic() + max_wait
         while not self._stopped:
-            quiet = time.monotonic() - self._last_partial_ts
+            quiet = time.monotonic() - self._last_partial_for_speakers(watched)
             if (quiet >= quiet_sec and not self._owner_visibly_speaking()) or time.monotonic() >= deadline:
                 return
             await asyncio.sleep(min(0.1, max(0.02, quiet_sec - quiet if quiet < quiet_sec else 0.1)))
@@ -137,9 +166,9 @@ class SpeechIoMixin:
                 entry = self._pending_by_speaker.get(spk)
                 if entry is None or entry[2] != token_ts:
                     return
-                text, _, _, target_action, last_scores = self._pending_by_speaker.pop(spk)
+                text, _, _, target_action = self._pending_by_speaker.pop(spk)
                 self._log(f"[WAIT_MORE -> 自動確定] 無音 {delay_sec:.1f}s 経過のため返答を開始します")
-                await self._utterance_queue.put((spk, text, False, target_action, last_scores))
+                await self._utterance_queue.put((spk, text, False, target_action))
             except asyncio.CancelledError:
                 return
 
@@ -147,6 +176,9 @@ class SpeechIoMixin:
 
     def _init_wake_monitor(self) -> None:
         """Create the SLEEP-only wake monitor and warm its models in the background."""
+        if getattr(self, "_external_duplex", None) is not None:
+            self._log("[WAKE] スマホモードのためローカルマイク呼びかけ監視はスキップ（スマホ画面から復帰可能）")
+            return
         if not self.settings.wake_monitor_enabled:
             self._log("[WAKE] ローカル呼びかけ監視は設定で無効です")
             return
@@ -321,12 +353,23 @@ class SpeechIoMixin:
     async def _soniox_loop(self) -> None:
         while not self._stopped and self.mode == "ACTIVE":
             try:
+                external_duplex = getattr(self, "_external_duplex", None)
+                if external_duplex is not None:
+                    if not getattr(external_duplex, "connected", False):
+                        self.soniox_connected = False
+                        self._log("[STT] スマホ音声の接続待ち...")
+                        ready = await external_duplex.wait_connected()
+                        if not ready or self._stopped or self.mode != "ACTIVE":
+                            return
                 provider = (getattr(self.settings, "stt_provider", "soniox") or "soniox").strip().lower()
                 if provider == "elevenlabs":
                     self._log(f"[STT] ElevenLabs Scribe v2 接続中 (model={self.settings.elevenlabs_stt_model})...")
                 else:
                     self._log(f"[STT] Soniox 接続中 (model={self.settings.soniox_model})...")
                 self.echo_guard.reset_session()
+                reset_spk = getattr(self, "_reset_speaker_tracking", None)
+                if callable(reset_spk):
+                    reset_spk()
                 self.soniox_connected = True
 
                 def _fmt(segs: list[SpeakerSegment]) -> str:
@@ -336,9 +379,17 @@ class SpeechIoMixin:
                     line = " ".join(p for p in (_fmt(final_segs), _fmt(prov_segs)) if p)
                     self._set_live_stt(line)
                     if line:
-                        plain = " ".join(s.text for s in (*final_segs, *prov_segs)).strip()
+                        now_p = time.monotonic()
+                        all_segs = (*final_segs, *prov_segs)
+                        partial_spks = {f"S{s.speaker}" if s.speaker else "S?" for s in all_segs}
+                        plain = " ".join(s.text for s in all_segs).strip()
                         if plain and (not self._recent_partials or self._recent_partials[-1] != plain):
                             self._recent_partials.append(plain)
+                        bg_spks: set[str] = getattr(self, "_background_speakers", set())
+                        by_spk: dict[str, float] = getattr(self, "_last_partial_by_speaker", {})
+                        callout_fn = getattr(self, "_has_callout_hint", None)
+                        has_callout_p = bool(callout_fn(plain)) if (callable(callout_fn) and plain) else False
+                        non_bg_present = any(s not in bg_spks for s in partial_spks) or has_callout_p
                         if self.tts.is_speaking:
                             if plain:
                                 sim = self.echo_guard.text_echo_similarity(plain)
@@ -349,9 +400,11 @@ class SpeechIoMixin:
                                 )
                                 mouth_ok = (not faces_now) or any(f.get("mouth_moving") for f in faces_now)
                                 if sim < self.echo_guard.similarity_threshold and mouth_ok:
-                                    self._last_partial_ts = time.monotonic()
-                                    # Direct mode never runs the Jev barge-in score, so stop here on
-                                    # the partial instead of waiting for endpoint + Claude round-trip.
+                                    for spk_p in partial_spks:
+                                        by_spk[spk_p] = now_p
+                                    if non_bg_present:
+                                        self._last_partial_ts = now_p
+                                    # Stop immediately on the live partial instead of waiting for endpoint + agent round-trip.
                                     should_barge, barge_reason = self._evaluate_partial_barge_in(plain, faces_now)
                                     if should_barge:
                                         self._trigger_partial_barge_in(
@@ -363,7 +416,10 @@ class SpeechIoMixin:
                                     if self._should_duck_for_live_speech(faces_now):
                                         self.tts.duck(self.settings.tts_duck_gain)
                         else:
-                            self._last_partial_ts = time.monotonic()
+                            for spk_p in partial_spks:
+                                by_spk[spk_p] = now_p
+                            if non_bg_present:
+                                self._last_partial_ts = now_p
 
                 def _on_endpoint(final_segs: list[SpeakerSegment]) -> None:
                     self._set_live_stt("")
@@ -398,7 +454,10 @@ class SpeechIoMixin:
                         local.feed_pcm(pcm)
 
                 provider = (getattr(self.settings, "stt_provider", "soniox") or "soniox").strip().lower()
-                aec_duplex = self.macos_aec if (self.macos_aec is not None and self.macos_aec.is_running) else None
+                if external_duplex is not None and getattr(external_duplex, "is_running", False):
+                    aec_duplex = external_duplex
+                else:
+                    aec_duplex = self.macos_aec if (self.macos_aec is not None and self.macos_aec.is_running) else None
                 if provider == "elevenlabs":
                     await stream_mic_to_elevenlabs(
                         self.settings.elevenlabs_api_key,
@@ -422,6 +481,10 @@ class SpeechIoMixin:
                         on_audio_pcm=_on_audio_pcm,
                         aec_duplex=aec_duplex,
                     )
+                self.soniox_connected = False
+                if external_duplex is not None and not getattr(external_duplex, "connected", False):
+                    self._log("[STT] スマホ音声切断のため STT を待機状態に戻しました")
+                    continue
             except asyncio.CancelledError:
                 self.soniox_connected = False
                 return

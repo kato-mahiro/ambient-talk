@@ -17,7 +17,6 @@ from ..agents.acp_tasks import AcpTaskManager
 from ..agents.acp_transport import AcpUnsafeConfigError
 from ..agents.claude_session import ClaudeMainSession
 from ..agents.claude_tasks import OpusTaskManager
-from ..agents.decision import ActionKind
 from ..agents.instructions import (
     ProjectConfig,
     ResponseStyle,
@@ -25,7 +24,7 @@ from ..agents.instructions import (
     compose_subagent_extra_instructions,
     resolve_layered_settings,
 )
-from ..agents.jev import JevClient, JevScores
+from ..agents.jev import JevClient
 from ..agents.permissions import PermissionRequest
 from ..agents.presets import (
     effective_acp_main_command,
@@ -37,8 +36,8 @@ from ..agents.protocol import BackgroundTask
 from ..agents.workspace import (
     detect_cli_executable,
     detect_project_root,
-    ensure_claude_workspace,
     ensure_project_state_dir,
+    ensure_workspace_dir,
     resolve_app_path,
     resolve_work_dir,
 )
@@ -73,7 +72,6 @@ Mode = Literal["ACTIVE", "SLEEP"]
 @dataclass
 class StatusSnapshot:
     mode: Mode = "ACTIVE"
-    use_jev: bool = False
     session_id: str = ""
     claude_session_id: str = ""
     main_agent_label: str = ""
@@ -88,10 +86,7 @@ class StatusSnapshot:
     mysql_connected: bool = False
     tts_connected: bool = False
     tts_speaking: bool = False
-    jev_busy: bool = False
     claude_main_busy: bool = False
-    address_threshold: float = 0.65
-    proactive_threshold: float = 0.70
     asd_threshold: float = 0.0
     faces: list[dict[str, Any]] = field(default_factory=list)
     tasks: list[BackgroundTask] = field(default_factory=list)
@@ -115,7 +110,6 @@ class AmbientOrchestrator(
         *,
         use_camera: bool = True,
         use_mic: bool = True,
-        use_jev: bool | None = None,
         workspace_dir: str | Path | None = None,
         work_dir: str | Path | None = None,
         response_style: ResponseStyle | None = None,
@@ -124,6 +118,7 @@ class AmbientOrchestrator(
         reset_session: bool = False,
         mic_device: int | None = None,
         camera_index: int | None = None,
+        external_duplex: Any | None = None,
         on_log: Callable[[str], None] | None = None,
         on_live_stt: Callable[[str], None] | None = None,
         on_chat: Callable[[str, str, str], None] | None = None,
@@ -131,9 +126,9 @@ class AmbientOrchestrator(
         self.settings = settings
         self.use_camera = use_camera
         self.use_mic = use_mic
-        self.use_jev: bool = settings.use_jev if use_jev is None else use_jev
         self.mic_device = mic_device
         self.camera_index = settings.camera_index if camera_index is None else camera_index
+        self._external_duplex = external_duplex
         self._on_log = on_log
         self._on_live_stt = on_live_stt
         # Structured transcript feed for chat-style UIs: (role, speaker, text), role in {"user", "ai"}
@@ -141,19 +136,13 @@ class AmbientOrchestrator(
 
         self.mode: Mode = "ACTIVE"
         self.session_id: str = self._new_session_id()
-        self.address_threshold: float = settings.address_threshold
-        self.proactive_threshold: float = settings.proactive_threshold
         self.asd_threshold: float = settings.asd_threshold
         self._last_activity_ts: float = time.monotonic()
 
         project_root = detect_project_root()
         self._project_root = project_root
-        self.workspace_dir = ensure_claude_workspace(
+        self.workspace_dir = ensure_workspace_dir(
             workspace_dir if workspace_dir is not None else settings.claude_workspace_dir,
-            project_root=project_root,
-            obsidian_vault_dir=settings.obsidian_vault_dir,
-            agent_name=settings.agent_name,
-            wake_word=settings.wake_word,
         )
         raw_work_dir = work_dir if work_dir is not None else (settings.work_dir.strip() or None)
         self.work_dir: Path = resolve_work_dir(raw_work_dir, fallback=self.workspace_dir)
@@ -172,9 +161,6 @@ class AmbientOrchestrator(
             )
         settings = eff_settings
         self.settings = settings
-        self.use_jev = settings.use_jev if use_jev is None else use_jev
-        self.address_threshold = settings.address_threshold
-        self.proactive_threshold = settings.proactive_threshold
         self.asd_threshold = settings.asd_threshold
 
         self._models_dir = resolve_app_path(settings.models_dir, project_root=project_root)
@@ -226,7 +212,6 @@ class AmbientOrchestrator(
         eff_session = (claude_session_id if claude_session_id is not None else settings.claude_session_id).strip() or None
         main_prompt = compose_main_system_prompt(
             settings=settings,
-            use_jev=self.use_jev,
             workspace_dir=self.workspace_dir,
             work_dir=self.work_dir,
             response_style=self.response_style,
@@ -348,21 +333,34 @@ class AmbientOrchestrator(
             )
         self.opus_manager: OpusTaskManager = task_mgr
         self._pending_permissions: deque[PermissionRequest] = deque()
-        self.cues = SoundCuePlayer(enabled=settings.sound_cues, volume=settings.sound_cues_volume)
+        cue_sink = (
+            external_duplex.enqueue_cue
+            if external_duplex is not None and hasattr(external_duplex, "enqueue_cue")
+            else None
+        )
+        self.cues = SoundCuePlayer(
+            enabled=settings.sound_cues,
+            volume=settings.sound_cues_volume,
+            on_samples=cue_sink,
+        )
         self._seen_task_ids: set[str] = set()
         self._done_task_ids: set[str] = set()
         self.camera: CameraWorker | None = None
 
         self.soniox_connected: bool = False
-        self.jev_busy: bool = False
 
-        # Two separate context lanes for Jev (20 items each) so background TV/chatter
+        # Two separate context lanes (20 items each) so background TV/chatter
         # never pushes out direct AI dialogue history.
         self._ai_dialogue_history: deque[dict[str, Any]] = deque(maxlen=20)
         self._ambient_background_log: deque[dict[str, Any]] = deque(maxlen=20)
         self._last_ambient_sent_to_claude_ts: float = 0.0
         self._last_ai_reply_ts: float = 0.0
         self._last_partial_ts: float = 0.0
+        # Per-speaker tracking within the current STT session (labels S1/S2/... are session-scoped).
+        self._last_partial_by_speaker: dict[str, float] = {}
+        self._background_speakers: set[str] = set()
+        self._speaker_silent_streak: dict[str, int] = {}
+        self._active_dialogue_speakers: set[str] = set()
         self._partial_barge_task: asyncio.Task[None] | None = None
         # Endpoint debounce: Soniox <end> fires on short pauses, so keep endpoint text until the
         # speaker has actually stopped (no new partial for stt_endpoint_hold_sec).
@@ -373,14 +371,12 @@ class AmbientOrchestrator(
         self._pending_interruption: SpeechInterruption | None = None
         # Monotonic time the owner last approved a report offer (skip re-asking for a while).
         self._report_approved_at: float = 0.0
-        # speaker -> (buffered_text, merge_count, updated_at, target_action, last_scores)
-        self._pending_by_speaker: dict[str, tuple[str, int, float, ActionKind, JevScores | None]] = {}
+        # speaker -> (buffered_text, merge_count, updated_at, target_action)
+        self._pending_by_speaker: dict[str, tuple[str, int, float, str]] = {}
         self._wait_more_timer: asyncio.Task[None] | None = None
         self._wait_more_speaker: str | None = None
-        # (speaker, text, is_manual, forced_action, forced_scores)
-        self._utterance_queue: asyncio.Queue[
-            tuple[str, str, bool, ActionKind | None, JevScores | None]
-        ] = asyncio.Queue()
+        # (speaker, text, is_manual, forced_action)
+        self._utterance_queue: asyncio.Queue[tuple[str, str, bool, str | None]] = asyncio.Queue()
         self._stt_enqueue_times: deque[float] = deque()
         self._inflight_utterance_tasks: set[asyncio.Task[None]] = set()
 
@@ -430,6 +426,13 @@ class AmbientOrchestrator(
             backup_count=int(getattr(settings, "turn_trace_backups", 5)),
         )
 
+    def _reset_speaker_tracking(self) -> None:
+        """Reset ephemeral STT speaker-label tracking when a new STT stream/session starts."""
+        self._last_partial_by_speaker.clear()
+        self._background_speakers.clear()
+        self._speaker_silent_streak.clear()
+        self._active_dialogue_speakers.clear()
+
     def _new_session_id(self) -> str:
         return f"sess_{time.strftime('%H%M%S')}_{uuid.uuid4().hex[:4]}"
 
@@ -445,7 +448,6 @@ class AmbientOrchestrator(
     def _effective_config_snapshot(self) -> dict[str, Any]:
         s = self.settings
         return {
-            "use_jev": self.use_jev,
             "aec_backend": self.aec_backend,
             "stt_provider": getattr(s, "stt_provider", "soniox"),
             "stt_endpoint_hold_sec": getattr(s, "stt_endpoint_hold_sec", 0.9),
@@ -457,7 +459,6 @@ class AmbientOrchestrator(
             "barge_in_echo_fuzzy_threshold": getattr(s, "barge_in_echo_fuzzy_threshold", 0.72),
             "skip_backchannel_tts": getattr(s, "skip_backchannel_tts", True),
             "asd_threshold": self.asd_threshold,
-            "address_threshold": self.address_threshold,
         }
 
     def _pop_recent_partials(self) -> list[str]:
@@ -503,7 +504,6 @@ class AmbientOrchestrator(
         rem = max(0, int(self.settings.active_timeout_seconds - (time.monotonic() - self._last_activity_ts)))
         return StatusSnapshot(
             mode=self.mode,
-            use_jev=self.use_jev,
             session_id=self.session_id,
             claude_session_id=self.claude_main.session_id or "",
             main_agent_label=self.main_agent_label,
@@ -518,10 +518,7 @@ class AmbientOrchestrator(
             mysql_connected=self.mysql.connected,
             tts_connected=self.tts.available,
             tts_speaking=self.tts.is_speaking,
-            jev_busy=self.jev_busy,
             claude_main_busy=self.claude_main.busy,
-            address_threshold=self.address_threshold,
-            proactive_threshold=self.proactive_threshold,
             asd_threshold=self.asd_threshold,
             faces=faces,
             tasks=list(self.opus_manager.tasks.values()),
@@ -536,10 +533,9 @@ class AmbientOrchestrator(
         self._log(f"[SYS] Ambient Talk v{__version__} 起動中...")
         self._log(f"[CFG] エージェント: main={self.main_agent_label} / sub={self.sub_agent_label}")
         self._log(f"[CFG] 作業フォルダ: {self.work_dir} (state={self.state_dir})")
-        resp_scope = "プロジェクト固有" if self.response_style.is_project_override else "デフォルト"
         proj_sources = ", ".join(self.project_config.sources) if self.project_config.sources else "なし"
         self._log(
-            f"[CFG] 応答方針: {resp_scope} ({self.response_style.source}) / プロジェクト設定: {proj_sources}"
+            f"[CFG] 応答方針: {self.response_style.source} / プロジェクト設定: {proj_sources}"
         )
         self._emit_chat("system", "SYS", f"Ambient Talk v{__version__} 起動 ({self.main_agent_label} / {self.sub_agent_label} @ {self.work_dir_name})")
 
@@ -575,10 +571,9 @@ class AmbientOrchestrator(
         # 2.5 Pre-warm persistent Claude CLI subprocess (stream-json)
         try:
             await self.claude_main.start()
-            route_mode = "Jev -> Claude" if self.use_jev else "Direct Claude (Jev OFF)"
             sid_short = (self.claude_main.session_id or "auto")[:12]
             self._log(
-                f"[OK ] メイン窓口常駐起動済み (agent={self.main_agent_label}, sub={self.sub_agent_label}, {route_mode}, cwd={self.work_dir}, session={sid_short})"
+                f"[OK ] メイン窓口常駐起動済み (agent={self.main_agent_label}, sub={self.sub_agent_label}, cwd={self.work_dir}, session={sid_short})"
             )
         except Exception as exc:
             self._log(f"[WARN] Claude 常駐事前起動スキップ: {exc}")
@@ -643,11 +638,6 @@ class AmbientOrchestrator(
             self.camera.stop()
             self.camera = None
 
-    def adjust_address_threshold(self, delta: float) -> float:
-        self.address_threshold = round(max(0.10, min(0.95, self.address_threshold + delta)), 2)
-        self._log(f"[CFG] address_threshold -> {self.address_threshold:.2f}")
-        return self.address_threshold
-
     def adjust_asd_threshold(self, delta: float) -> float:
         new_val = round(max(-2.0, min(3.0, self.asd_threshold + delta)), 2)
         self.asd_threshold = new_val
@@ -675,8 +665,8 @@ class AmbientOrchestrator(
             if self._reports.current is not None:
                 # Mic is off in SLEEP: nobody can answer the offer -> keep it for later.
                 self._reports.defer(time.monotonic(), count_attempt=False)
-            self._set_live_stt("(SLEEP: Soniox/Jev 停止中・ローカル呼びかけ監視のみ)")
-            self._log("[MODE] -> SLEEP (Soniox/Jev 停止。裏 Opus タスクは稼働継続)")
+            self._set_live_stt("(SLEEP: Soniox 停止中・ローカル呼びかけ監視のみ)")
+            self._log("[MODE] -> SLEEP (Soniox 停止。裏タスクは稼働継続)")
         else:
             self.session_id = self._new_session_id()
             self._last_activity_ts = time.monotonic()
@@ -690,6 +680,12 @@ class AmbientOrchestrator(
 
     def _init_platform_aec(self) -> None:
         """Initialize OS-native AEC (macOS VoiceProcessingIO) and log active AEC backend clearly."""
+        if self._external_duplex is not None:
+            self.tts.set_audio_output(self._external_duplex)
+            self.aec_backend = "phone:webrtc"
+            self._log("[OK ] AEC: Phone WebRTC ブリッジ有効 (スマホ側のマイク/スピーカー/ハードウェアAECを使用)")
+            self._emit_chat("system", "PHONE", "スマホ音声ブリッジ (WebRTC + ハードウェア AEC) 待機中")
+            return
         if not self.use_mic:
             self.aec_backend = "none"
             self._log("[INFO] AEC: マイク無効 (--no-mic) のためスキップ")
@@ -708,6 +704,9 @@ class AmbientOrchestrator(
             self._log(f"[INFO] AEC: {desc}")
 
     def _start_macos_aec_if_enabled(self, *, log_startup: bool = False) -> None:
+        if self._external_duplex is not None:
+            self.tts.set_audio_output(self._external_duplex)
+            return
         if (
             sys.platform != "darwin"
             or not self.use_mic
@@ -735,6 +734,8 @@ class AmbientOrchestrator(
             self._log(f"[WARN] AEC: macOS VoiceProcessingIO 起動失敗（sounddevice + EchoGuard で継続）: {exc}")
 
     def _stop_macos_aec(self) -> None:
+        if self._external_duplex is not None:
+            return
         self.tts.set_audio_output(None)
         duplex = self.macos_aec
         if duplex is not None:
@@ -757,4 +758,4 @@ class AmbientOrchestrator(
             await self.set_mode("ACTIVE")
         self._last_activity_ts = time.monotonic()
         self._cancel_wait_more_timer()
-        await self._utterance_queue.put(("MANUAL", cleaned, True, None, None))
+        await self._utterance_queue.put(("MANUAL", cleaned, True, None))

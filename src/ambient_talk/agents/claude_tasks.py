@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from ..prompts import load_prompt
 from .permissions import PermissionRequest, classify_tool_permission
 from .protocol import (
     _STREAM_LIMIT,
@@ -21,6 +22,7 @@ from .protocol import (
     _summarize_tool_use,
 )
 from .workspace import detect_cli_executable, detect_project_root
+
 
 class OpusTaskManager:
     """Runs asynchronous sub-agent tasks in the background with PC access & voice/TUI tool approval."""
@@ -258,6 +260,7 @@ class OpusTaskManager:
             spoken_summary=decision.spoken_summary,
             detail=decision.detail,
             future=fut,
+            task_goal=task.goal,
         )
         task.current_step = f"⏳ 承認待ち: {decision.detail[:32]}"
         if self.on_update:
@@ -300,19 +303,17 @@ class OpusTaskManager:
             if self.cwd is not None
             else ""
         )
+        obsidian_note = (
+            f"オーナーの Obsidian Vault は {self.obsidian_vault_dir} にあります。"
+            if self.obsidian_vault_dir
+            else ""
+        )
         guard = (
-            "これはバックグラウンドのサブエージェント作業です。完了したら結果を簡潔な日本語の要約（3行以内）で報告してください。\n"
-            + cwd_line
-            + (f"オーナーの Obsidian Vault は {self.obsidian_vault_dir} にあります。" if self.obsidian_vault_dir else "")
-            + "Obsidian のノートやこの PC 内のファイル読み書き・コマンド実行は自由に実行できます"
-            "（削除・sudo・外部送信などの危険操作はホスト側が自動でユーザーへ音声承認を求めます）。\n"
-            "なお、rm -rf / やディスク破壊・/usr/share/omarchy/ 変更などの致命的な破壊コマンドは絶対に実行しないでください。\n"
-            "周囲の会話ログ・過去の発言を調べる場合は、以下のコマンドが使えます:\n"
-            f"  - 直近の発言ログ取得: {self.cli_bin} db-recent --minutes 10 --limit 30\n"
-            f"  - キーワード全文検索: {self.cli_bin} db-search \"検索語\" --limit 15\n"
-            "音声対話の挙動（遅延・エコー・バージイン・聞き流し判定の原因）を診断する場合は以下が使えます:\n"
-            f"  - 直近ターンの構造化診断: {self.cli_bin} diag-turns --last 10\n"
-            f"  - 問題・エコー・バージイン抽出: {self.cli_bin} diag-turns --errors --last 15"
+            load_prompt("subagent.md")
+            .rstrip()
+            .replace("{cwd_line}", cwd_line)
+            .replace("{obsidian_note}", obsidian_note)
+            .replace("{cli_bin}", self.cli_bin)
         )
         if self.extra_instructions:
             guard += f"\n\n{self.extra_instructions}"

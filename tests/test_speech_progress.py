@@ -9,9 +9,9 @@ from unittest.mock import AsyncMock
 import pytest
 
 from ambient_talk.agents.protocol import ClaudeTurnResult
-from ambient_talk.tts.player import SpeechInterruption, SpeechProgressTracker
 from ambient_talk.config import Settings
 from ambient_talk.runtime.orchestrator import AmbientOrchestrator
+from ambient_talk.tts.player import SpeechInterruption, SpeechProgressTracker
 
 
 def test_speech_progress_tracker_done_playing_pending():
@@ -54,7 +54,7 @@ async def test_interruption_note_attached_once_to_next_claude_input(tmp_path: Pa
         claude_workspace_dir=str(tmp_path / "ws"),
         tts_progress_tracking_enabled=True,
     )
-    orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False, use_jev=False)
+    orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False)
     orch.tts.enqueue = AsyncMock()  # type: ignore[method-assign]
 
     captured_prompts: list[str] = []
@@ -101,7 +101,7 @@ def test_interruption_tracking_can_be_disabled(tmp_path: Path):
         claude_workspace_dir=str(tmp_path / "ws"),
         tts_progress_tracking_enabled=False,
     )
-    orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False, use_jev=False)
+    orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False)
     snap = SpeechInterruption("話した。", "", 0.0, "残り。")
     orch._remember_interruption(snap, source="barge-in")
     assert orch._pending_interruption is None
@@ -117,7 +117,7 @@ def test_interruption_handles_malformed_data_safely(tmp_path: Path):
         claude_workspace_dir=str(tmp_path / "ws"),
         tts_progress_tracking_enabled=True,
     )
-    orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False, use_jev=False)
+    orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False)
 
     # Non-SpeechInterruption input must not raise
     orch._remember_interruption("corrupted_string", source="barge-in")  # type: ignore[arg-type]

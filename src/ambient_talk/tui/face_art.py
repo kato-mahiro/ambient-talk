@@ -59,7 +59,6 @@ def resolve_face_state(
     mode: str,
     tts_speaking: bool,
     claude_main_busy: bool,
-    jev_busy: bool = False,
     listening: bool = False,
     pending_permission: bool = False,
     running_subagents: int = 0,
@@ -69,7 +68,7 @@ def resolve_face_state(
         return FaceState.APPROVAL
     if tts_speaking:
         return FaceState.SPEAKING
-    if claude_main_busy or jev_busy:
+    if claude_main_busy:
         return FaceState.THINKING
     if listening and mode == "ACTIVE":
         return FaceState.LISTENING
@@ -87,7 +86,6 @@ def state_from_snapshot(st: Any, *, listening: bool) -> FaceState:
         mode=st.mode,
         tts_speaking=st.tts_speaking,
         claude_main_busy=st.claude_main_busy,
-        jev_busy=getattr(st, "jev_busy", False),
         listening=listening,
         pending_permission=st.pending_permission is not None,
         running_subagents=running,

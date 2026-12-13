@@ -3,16 +3,16 @@ from types import SimpleNamespace
 from ambient_talk.tui.face_art import (
     EYE_H,
     EYE_W,
+    SIZE_PROFILES,
     EyeParams,
     FaceState,
     append_chat,
     eye_params,
     face_frame,
     mouth_frame,
-    SIZE_PROFILES,
     render_eye,
-    select_size_profile,
     resolve_face_state,
+    select_size_profile,
     speaker_color,
     state_from_snapshot,
     subagent_orbit,
@@ -29,7 +29,6 @@ def test_state_priority():
     assert _state() == FaceState.IDLE
     assert _state(listening=True) == FaceState.LISTENING
     assert _state(claude_main_busy=True, listening=True) == FaceState.THINKING
-    assert _state(jev_busy=True) == FaceState.THINKING
     assert _state(tts_speaking=True, claude_main_busy=True) == FaceState.SPEAKING
     assert _state(pending_permission=True, tts_speaking=True) == FaceState.APPROVAL
     assert _state(running_subagents=2) == FaceState.SUBAGENT
@@ -44,7 +43,6 @@ def test_state_from_snapshot_counts_running_tasks():
         mode="ACTIVE",
         tts_speaking=False,
         claude_main_busy=False,
-        jev_busy=False,
         pending_permission=None,
         tasks=[SimpleNamespace(status="completed"), SimpleNamespace(status="running")],
     )

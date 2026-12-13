@@ -330,8 +330,8 @@ class _DummyHost(SubagentMixin, ApprovalMixin):
     def _log(self, msg: str) -> None:
         self.logs.append(msg)
 
-    async def _confirm_subagent_action(self, action: str, goal: str, *, self_modification: bool = False) -> bool:
-        self.confirm_calls.append({"action": action, "goal": goal, "self_modification": self_modification})
+    async def _confirm_subagent_action(self, action: str, goal: str) -> bool:
+        self.confirm_calls.append({"action": action, "goal": goal})
         return True
 
 
@@ -368,7 +368,7 @@ async def test_subagent_mixin_resume_flow_and_guards():
     assert host.opus_manager.dispatched_calls == []
     assert any("まだ実行中のため継続起動しません" in m for m in host.logs)
 
-    # Resuming t01 with similar/follow-up goal is NOT blocked by dedup and inherits self_modification check
+    # Resuming t01 with similar/follow-up goal is NOT blocked by dedup
     await host._apply_subagent_actions(
         [],
         [DispatchedSpec(goal="テストも追加して", resume_task_id="t01")],
@@ -376,7 +376,6 @@ async def test_subagent_mixin_resume_flow_and_guards():
     )
     assert len(host.opus_manager.dispatched_calls) == 1
     assert host.opus_manager.dispatched_calls[0]["resume_task_id"] == "t01"
-    assert host.confirm_calls[0]["self_modification"] is True
     assert "t01 の継続" in host.confirm_calls[0]["goal"]
 
     # Lineage shows up in task status lines

@@ -25,33 +25,29 @@ def _settings(**overrides: object) -> Settings:
     return Settings(_env_file=None, **overrides)  # type: ignore[arg-type]
 
 
-def test_response_style_falls_back_to_default_and_allows_project_override(tmp_path: Path) -> None:
+def test_response_style_is_global_and_preserves_user_edits(tmp_path: Path) -> None:
     ws = tmp_path / "home-ws"
-    proj_plain = tmp_path / "proj-plain"
-    proj_custom = tmp_path / "proj-custom"
-    proj_plain.mkdir()
-    (proj_custom / ".ambient-talk").mkdir(parents=True)
-
-    # Project without response.md uses default <workspace>/response.md (seeded automatically)
-    r_plain = load_response_style(ws, proj_plain)
-    assert not r_plain.is_project_override
-    assert (ws / "response.md").is_file()
-    assert r_plain.source == str(ws / "response.md")
-
-    # User edits to default response.md are preserved
-    (ws / "response.md").write_text("# Default\n落ち着いた敬語で簡潔に話す。\n", encoding="utf-8")
-    r_plain2 = load_response_style(ws, proj_plain)
-    assert "落ち着いた敬語で簡潔に話す。" in r_plain2.content
-    assert not r_plain2.is_project_override
-
-    # Project with .ambient-talk/response.md overrides only response style
-    (proj_custom / ".ambient-talk" / "response.md").write_text(
-        "# Custom\nフレンドリーなタメ口で1文だけ答える。\n", encoding="utf-8"
+    proj_with_ignored = tmp_path / "proj-ignored"
+    (proj_with_ignored / ".ambient-talk").mkdir(parents=True)
+    (proj_with_ignored / ".ambient-talk" / "response.md").write_text(
+        "# Ignored\nプロジェクト別の上書きは使われない。\n", encoding="utf-8"
     )
-    r_custom = load_response_style(ws, proj_custom)
-    assert r_custom.is_project_override
-    assert "フレンドリーなタメ口" in r_custom.content
-    assert r_custom.source == str(proj_custom.resolve() / ".ambient-talk" / "response.md")
+
+    # Global <workspace>/response.md is seeded automatically with hiragana guidance
+    r_default = load_response_style(ws)
+    assert (ws / "response.md").is_file()
+    assert r_default.source == str(ws / "response.md")
+    assert "ひらがな" in r_default.content
+
+    # User edits to global response.md are preserved and never overridden by project files
+    (ws / "response.md").write_text("# Global\n落ち着いた敬語でひらがなで話す。\n", encoding="utf-8")
+    r_edited = load_response_style(ws)
+    assert "落ち着いた敬語でひらがなで話す。" in r_edited.content
+    assert r_edited.source == str(ws / "response.md")
+
+    _, r_resolved, _ = resolve_layered_settings(_settings(), workspace_dir=ws, work_dir=proj_with_ignored)
+    assert r_resolved.source == str(ws / "response.md")
+    assert "プロジェクト別の上書き" not in r_resolved.content
 
 
 def test_project_config_and_security_whitelist(tmp_path: Path) -> None:
@@ -68,14 +64,14 @@ lint_command = "ruff check ."
 [settings]
 agent_name = "ミカ"
 wake_word = "ミカ"
-subagent_confirm_on_self_modify = true
+protect_self_source_edits = true
 barge_in_min_chars = 6
 """.strip()
         + "\n",
         encoding="utf-8",
     )
     (cfg_dir / "project.md").write_text("必ず型ヒントを守ること。", encoding="utf-8")
-    (cfg_dir / "subagent.md").write_text("破壊的変更は事前に相談すること。", encoding="utf-8")
+    (cfg_dir / "subagent.md").write_text("旧ファイルは無視される。", encoding="utf-8")
     (proj / "CLAUDE.md").write_text("# My Repo\nPython CLI app.\n", encoding="utf-8")
 
     cfg = load_project_config(proj)
@@ -86,14 +82,14 @@ barge_in_min_chars = 6
     assert cfg.settings_overrides == {
         "agent_name": "ミカ",
         "wake_word": "ミカ",
-        "subagent_confirm_on_self_modify": True,
+        "protect_self_source_edits": True,
         "barge_in_min_chars": 6,
     }
     assert "型ヒント" in cfg.project_policy
-    assert "破壊的変更" in cfg.subagent_policy
     assert "Python CLI app." in cfg.repo_doc_summary
     assert ".ambient-talk/config.toml" in cfg.sources
     assert ".ambient-talk/project.md" in cfg.sources
+    assert ".ambient-talk/subagent.md" not in cfg.sources
     assert "CLAUDE.md" in cfg.sources
 
     # Disallowed / sensitive keys in project [settings] must be rejected
@@ -166,34 +162,33 @@ def test_prompt_separates_response_style_and_project_policy_with_custom_agent_na
         encoding="utf-8",
     )
     (proj / ".ambient-talk" / "project.md").write_text("変更時は必ずテストを回す。", encoding="utf-8")
-    (proj / ".ambient-talk" / "subagent.md").write_text("影響範囲を先に確認する。", encoding="utf-8")
     (proj / "AGENTS.md").write_text("# Agents Guide\nUse dataclasses.\n", encoding="utf-8")
 
     s = _settings(agent_name="ミカ", agent_aliases="みか,ミカさん", wake_word="ミカ")
     assert collect_agent_call_names(s) == ["ミカ", "みか", "ミカさん"]
 
-    resp = load_response_style(ws, proj)
+    resp = load_response_style(ws)
     pcfg = load_project_config(proj)
 
     main_prompt = compose_main_system_prompt(
         settings=s,
-        use_jev=False,
         workspace_dir=ws,
         work_dir=proj,
         response_style=resp,
         project=pcfg,
     )
-    # Fixed protocol tags preserved, no hardcoded personal name
+    # Fixed protocol tags preserved, no hardcoded personal name or kanji-only style
     assert "<speak>" in main_prompt
     assert "<silent/>" in main_prompt
     assert "<dispatch_task" in main_prompt
+    assert "漢字かな混じり" not in main_prompt
     assert "ドロシー" not in main_prompt
     assert "ドリー" not in main_prompt
     # Dynamic user-configured name injected
     assert "ミカ" in main_prompt
     assert "みか" in main_prompt
-    # Response style (default) and Project policy (project.md) kept distinct
-    assert "応答方針・喋り方（デフォルト" in main_prompt
+    # Global response style and Project policy (project.md) kept distinct
+    assert f"応答方針・喋り方（{ws / 'response.md'}）" in main_prompt
     assert "話し方は丁寧語で1文にまとめる。" in main_prompt
     assert "プロジェクト方針 (.ambient-talk/project.md)" in main_prompt
     assert "変更時は必ずテストを回す。" in main_prompt
@@ -203,14 +198,13 @@ def test_prompt_separates_response_style_and_project_policy_with_custom_agent_na
     assert "uv run pytest" in sub_extra
     assert "uv run ruff check ." in sub_extra
     assert "変更時は必ずテストを回す。" in sub_extra
-    assert "影響範囲を先に確認する。" in sub_extra
 
 
 def test_self_repo_config_and_orchestrator_wiring(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     self_repo = detect_project_root()
     self_cfg = load_project_config(self_repo)
-    assert self_cfg.settings_overrides.get("subagent_confirm_on_self_modify") is True
+    assert self_cfg.settings_overrides.get("protect_self_source_edits") is True
     assert ".ambient-talk/project.md" in self_cfg.sources
 
     orch = AmbientOrchestrator(
@@ -220,14 +214,59 @@ def test_self_repo_config_and_orchestrator_wiring(tmp_path: Path) -> None:
         workspace_dir=ws,
         work_dir=self_repo,
     )
-    assert orch.settings.subagent_confirm_on_self_modify is True
-    assert not orch.response_style.is_project_override
+    assert orch.settings.protect_self_source_edits is True
     assert orch.get_status().response_style_source == str(ws / "response.md")
     assert "uv run pytest" in orch.opus_manager.extra_instructions
 
     parser = build_parser()
     args = parser.parse_args(["run", "--dir", str(self_repo), "--workspace", str(ws)])
     eff, _, _, resp, pcfg = resolve_cli_runtime(_settings(), args, validate_executables=False)
-    assert eff.subagent_confirm_on_self_modify is True
-    assert not resp.is_project_override
+    assert eff.protect_self_source_edits is True
+    assert resp.source == str(ws / "response.md")
     assert ".ambient-talk/project.md" in pcfg.sources
+
+
+def test_bundled_markdown_prompts_and_subagent_guard_rendering(tmp_path: Path) -> None:
+    from ambient_talk.agents.acp_session import (
+        ACP_MAIN_NO_TOOLS_NOTE,
+        ACP_MAIN_READONLY_TOOLS_NOTE,
+    )
+    from ambient_talk.agents.claude_tasks import OpusTaskManager
+    from ambient_talk.agents.instructions import DEFAULT_RESPONSE_STYLE
+    from ambient_talk.agents.protocol import (
+        MAIN_SYSTEM_PROMPT,
+        BackgroundTask,
+    )
+    from ambient_talk.prompts import load_prompt
+
+    for name in (
+        "main.md",
+        "default_response.md",
+        "acp_no_tools.md",
+        "acp_readonly_tools.md",
+        "subagent.md",
+    ):
+        assert load_prompt(name).strip(), f"empty bundled prompt: {name}"
+
+    assert MAIN_SYSTEM_PROMPT == load_prompt("main.md")
+    assert "<silent/>" in MAIN_SYSTEM_PROMPT
+    assert DEFAULT_RESPONSE_STYLE == load_prompt("default_response.md")
+    assert load_prompt("acp_no_tools.md").strip() in ACP_MAIN_NO_TOOLS_NOTE
+    assert load_prompt("acp_readonly_tools.md").strip() in ACP_MAIN_READONLY_TOOLS_NOTE
+
+    vault = tmp_path / "vault"
+    mgr = OpusTaskManager(
+        cwd=tmp_path,
+        obsidian_vault_dir=str(vault),
+        cli_bin="/usr/local/bin/ambient-talk",
+        extra_instructions="テストを必ず実行すること。",
+    )
+    guard = mgr._build_guard(BackgroundTask(task_id="t01", goal="check", proactive=True))
+    assert str(tmp_path.resolve()) in guard
+    assert str(vault.resolve()) in guard
+    assert "/usr/local/bin/ambient-talk db-recent" in guard
+    assert "テストを必ず実行すること。" in guard
+    assert "先回りの自律調査" in guard
+    assert "{cwd_line}" not in guard
+    assert "{obsidian_note}" not in guard
+    assert "{cli_bin}" not in guard

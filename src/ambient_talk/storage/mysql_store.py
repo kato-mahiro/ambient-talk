@@ -7,7 +7,6 @@ from typing import Any
 
 import aiomysql
 
-from ..agents.jev import JevScores
 from ..config import Settings
 
 
@@ -56,18 +55,24 @@ class MySQLStore:
         faces_snapshot: list[dict[str, Any]],
         location: str,
         snr_db: float | None,
-        jev_decision: str,
-        scores: JevScores,
+        decision: str,
+        is_addressed: float = 0.0,
+        is_meaningful_log: float = 1.0,
+        needs_proactive_action: float = 0.0,
         proactive_triggered: bool = False,
     ) -> int | None:
         if self._pool is None:
             return None
         db_decision = {
+            "DIRECT_RESPOND": "RESPONDED",
             "RESPOND": "RESPONDED",
+            "DIRECT_PROACTIVE": "LOGGED_ONLY",
             "PROACTIVE": "LOGGED_ONLY",
+            "DIRECT_SILENT": "LOGGED_ONLY",
             "LOG_ONLY": "LOGGED_ONLY",
+            "LOCAL_NO_MOUTH": "IGNORED",
             "IGNORED": "IGNORED",
-        }.get(jev_decision, "LOGGED_ONLY")
+        }.get(decision, "LOGGED_ONLY")
 
         sql = """
             INSERT INTO utterance_logs (
@@ -89,11 +94,11 @@ class MySQLStore:
                     location,
                     snr_db,
                     db_decision,
-                    scores.is_addressed,
-                    scores.is_turn_complete,
-                    scores.is_barge_in_intent,
-                    scores.is_meaningful_log,
-                    scores.needs_proactive_action,
+                    is_addressed,
+                    1.0,
+                    None,
+                    is_meaningful_log,
+                    needs_proactive_action,
                     proactive_triggered,
                 ),
             )

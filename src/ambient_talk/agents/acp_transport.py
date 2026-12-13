@@ -39,6 +39,31 @@ _CLAUDE_ALIASES = frozenset({"", "opus", "sonnet", "haiku", "default", "fable"})
 # Tool kinds (ACP ToolKind) that cannot change anything on their own.
 _READ_ONLY_KINDS = frozenset({"read", "search", "think", "fetch", "switch_mode"})
 
+# Strict allowlist of read-only search arguments (used when ACP agents emit web search as kind="other").
+_READ_ONLY_SEARCH_KEYS = frozenset(
+    {
+        "query",
+        "q",
+        "numResults",
+        "num_results",
+        "limit",
+        "max_results",
+        "maxResults",
+        "type",
+        "livecrawl",
+        "contextMaxCharacters",
+        "topic",
+        "domains",
+        "include_domains",
+        "exclude_domains",
+        "language",
+        "lang",
+        "region",
+        "recency",
+        "days",
+    }
+)
+
 
 class AcpUnsafeConfigError(RuntimeError):
     """Raised when the configured ACP agent cannot be put into a safe (ask) mode."""
@@ -173,14 +198,24 @@ def acp_tool_to_host(tool_call: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         return "Edit", {"file_path": path or title}
     if kind == "fetch":
         return "WebFetch", {"url": str(raw.get("url") or title)}
+    if kind == "search" and isinstance(raw.get("query"), str) and raw["query"].strip():
+        return "WebSearch", {"query": str(raw["query"])}
     if kind in _READ_ONLY_KINDS:
         return "Read", {"file_path": path}
-    name = title.split(":")[0].strip() or "acp_tool"
+    if (
+        raw
+        and isinstance(raw.get("query"), str)
+        and raw["query"].strip()
+        and set(raw.keys()).issubset(_READ_ONLY_SEARCH_KEYS)
+    ):
+        return "WebSearch", {"query": str(raw["query"])}
+    raw_name = title.split(":")[0].strip()
+    name = raw_name if (raw_name and len(raw_name) <= 24 and " " not in raw_name) else "tool"
     return f"acp:{name}", raw or {"title": title}
 
 
 # Host-side names that only read (acp_tool_to_host maps read/search/think/fetch kinds here).
-_READONLY_HOST_TOOLS = frozenset({"Read", "WebFetch"})
+_READONLY_HOST_TOOLS = frozenset({"Read", "WebFetch", "WebSearch"})
 
 
 def _is_secret_path(path: str) -> bool:
@@ -504,6 +539,19 @@ class _AcpConnection(_AcpTransport):
         merged.update({k: v for k, v in tool_call.items() if v is not None})
         options = [o for o in (params.get("options") or []) if isinstance(o, dict)]
         name, inp = acp_tool_to_host(merged)
+        # Same toolCallId already approved by the user (e.g. multi-step execute/fetch script):
+        # auto-allow subsequent sub-requests without prompting again, unless hard-denied.
+        if (
+            call_id
+            and call_id in self.approved_calls
+            and classify_tool_permission(
+                name, inp, protected_self_root=self.mgr.protected_self_root
+            ).action
+            != "deny"
+        ):
+            option_id = _pick_option(options, True)
+            if option_id:
+                return {"outcome": {"outcome": "selected", "optionId": option_id}}
         verdict = await self.mgr._resolve_permission(self.task, call_id or "acp", name, inp)
         if verdict is None:
             return {"outcome": {"outcome": "cancelled"}}

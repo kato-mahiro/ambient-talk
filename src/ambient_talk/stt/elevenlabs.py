@@ -128,7 +128,7 @@ async def stream_mic_to_elevenlabs(
 
             async def _duplex_sender() -> None:
                 await session_ready.wait()
-                while getattr(aec_duplex, "is_running", False):
+                while getattr(aec_duplex, "is_running", False) and getattr(aec_duplex, "connected", True):
                     pcm = aec_duplex.read_mic_16k_pcm(80)
                     if not pcm:
                         await asyncio.sleep(0.015)
@@ -149,7 +149,7 @@ async def stream_mic_to_elevenlabs(
             try:
                 done, pending = await asyncio.wait(
                     {sender_task, receiver_task},
-                    return_when=asyncio.FIRST_EXCEPTION,
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
                 for task in pending:
                     task.cancel()

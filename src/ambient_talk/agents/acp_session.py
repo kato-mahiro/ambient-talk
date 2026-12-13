@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from ..prompts import load_prompt
 from .acp_transport import (
     ACP_PROTOCOL_VERSION,
     _AcpTransport,
@@ -39,32 +41,10 @@ from .protocol import (
 _MAIN_INSTRUCTIONS_EVERY = 30
 
 # Non-Claude models tend to invent tool tags when they see tools they may not use.
-ACP_MAIN_NO_TOOLS_NOTE = """
-【このメイン窓口でのツール利用について】
-あなた自身はツール（bash・ファイルの読み書き・検索・Web 取得など）を一切使えません。読み取り専用ツールも持たない前提を崩さず、無理にツールを呼ぼうとしないでください（呼ぼうとすると拒否されます）。
-<bash> や <tool> のような独自タグや、コマンドだけを書いた返答は禁止です（実行されません）。
-
-【dispatch を出すかどうかの目安】
-- 一瞬で終わる軽い確認は dispatch しない: 一般知識、これまでの会話の文脈、自分の設定知識、単純な計算、用語の確認などは、あなた自身がその場で 1〜2 文で短く答えてください（例: 「今の月星座は？」のような占星術の計算だけは、必要なら「裏で計算するね」と一言添えて dispatch してよい）。
-- dispatch は、複数ファイルの横断検索・PC 操作・ファイル書き込み・コマンド実行・削除・sudo・DB/Obsidian の検索など、実際に手を動かす必要がある場合だけにしてください。
-- 同じ調査・同じ依頼を繰り返さないでください。入力に含まれる裏タスクの状況（実行中・完了済み・結果報告待ち）を確認し、同種のタスクがすでにあれば dispatch せず、結果を待つか結果を使って <speak> だけで返してください。
-- dispatch の前に、何をしようとしているか・なぜ必要か・何を変更/実行するかを一言で添えてください（例: 「設定ファイルを確認するね」）。起動と停止はオーナーの確認後に実行されます。
-"""
+ACP_MAIN_NO_TOOLS_NOTE = "\n" + load_prompt("acp_no_tools.md")
 
 # Used when acp_main_readonly_tools_enabled=true: the main window may read/fetch by itself.
-ACP_MAIN_READONLY_TOOLS_NOTE = """
-【このメイン窓口でのツール利用について】
-あなたは読み取り専用のツール（read: ファイル読み取り、grep / glob / list: 検索・一覧、webfetch: Web ページ取得）だけを自分で使えます。書き込み・編集（write/edit）・コマンド実行（bash）・削除・sudo・外部への送信・タスク起動は使えません（呼ぼうとすると拒否されます）。
-一瞬で終わる確認・調査（設定やメモの読み取り、ファイル一覧、grep 検索、Web ページの取得）は dispatch せず、自分でツールを使って短く答えてください。ツールの結果は <speak> で簡潔に伝えてください。
-PC の操作・ファイルの書き込み・コマンド実行・削除・sudo・重い横断調査・DB/Obsidian の検索など、実際に手を動かす必要があるときは、必ず <dispatch_task model="sonnet">具体的な作業指示</dispatch_task> で裏エージェントに依頼してください。
-<bash> や <tool> のような独自タグや、コマンドだけを書いた返答は禁止です（実行されません）。
-
-【dispatch を出すかどうかの目安】
-- 軽い読み取りだけの質問は dispatch しない: 一般知識、これまでの会話の範囲、自分の設定知識、手元のファイルや Web のちょっとした確認は、あなた自身がその場で短く答えてください。
-- dispatch は、重い調査・複数ファイルの横断検索・PC 操作・ファイル書き込み・コマンド実行・削除・sudo・DB/Obsidian の検索など、実際に手を動かす必要がある場合だけにしてください。
-- 同じ調査・同じ依頼を繰り返さないでください。入力に含まれる裏タスクの状況（実行中・完了済み・結果報告待ち）を確認し、同種のタスクがすでにあれば dispatch せず、結果を待つか結果を使って <speak> だけで返してください。
-- dispatch の前に、何をしようとしているか・なぜ必要か・何を変更/実行するかを一言で添えてください（例: 「設定ファイルを確認するね」）。起動と停止はオーナーの確認後に実行されます。
-"""
+ACP_MAIN_READONLY_TOOLS_NOTE = "\n" + load_prompt("acp_readonly_tools.md")
 
 
 class AcpMainSession(_AcpTransport):
@@ -104,13 +84,16 @@ class AcpMainSession(_AcpTransport):
         self.argv, self.env = build_agent_launch(
             command, force_ask=True, trust_unverified=trust_unverified, overlay=overlay
         )
-        self.session_id: str | None = None if reset_session else self._load_saved_session()
+        saved_sid, saved_hash = (None, "") if reset_session else self._load_saved_session()
+        self.session_id: str | None = saved_sid
+        self._saved_instructions_hash: str = saved_hash
         self.busy = False
         self._lock = asyncio.Lock()
         self._started = False
         self._stderr_task: asyncio.Task[str] | None = None
         self._turns_since_instructions = 0
         self._need_instructions = True
+        self._instructions_updated = False
         self._cancel_requested = False
         # Per-turn streaming state (only active while a session/prompt is in flight).
         self._collecting = False
@@ -124,24 +107,41 @@ class AcpMainSession(_AcpTransport):
         self._approved_calls: set[str] = set()
 
     # ---- persistence -------------------------------------------------------
-    def _load_saved_session(self) -> str | None:
+    def _effective_instructions(self) -> str:
+        if not self.system_prompt:
+            return ""
+        note = ACP_MAIN_READONLY_TOOLS_NOTE if self.readonly_tools else ACP_MAIN_NO_TOOLS_NOTE
+        return f"{self.system_prompt}{note}"
+
+    def _instructions_hash(self) -> str:
+        body = self._effective_instructions()
+        if not body:
+            return ""
+        return hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+
+    def _load_saved_session(self) -> tuple[str | None, str]:
         if self.session_store_path is None or not self.session_store_path.exists():
-            return None
+            return None, ""
         try:
             data = json.loads(self.session_store_path.read_text(encoding="utf-8"))
         except Exception:
-            return None
+            return None, ""
         if data.get("command") != self.command:
-            return None
-        return str(data.get("session_id") or "").strip() or None
+            return None, ""
+        sid = str(data.get("session_id") or "").strip() or None
+        saved_hash = str(data.get("instructions_hash") or "").strip()
+        return sid, saved_hash
 
     def _save_session(self) -> None:
         if self.session_store_path is None or not self.session_id:
             return
         try:
             self.session_store_path.parent.mkdir(parents=True, exist_ok=True)
+            payload: dict[str, str] = {"session_id": self.session_id, "command": self.command}
+            if self._saved_instructions_hash:
+                payload["instructions_hash"] = self._saved_instructions_hash
             self.session_store_path.write_text(
-                json.dumps({"session_id": self.session_id, "command": self.command}, ensure_ascii=False, indent=2),
+                json.dumps(payload, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
         except Exception:
@@ -200,8 +200,16 @@ class AcpMainSession(_AcpTransport):
                     "session/load", {"sessionId": self.session_id, "cwd": cwd, "mcpServers": []}, timeout=t
                 )
                 res = loaded if isinstance(loaded, dict) else {}
-                self._need_instructions = False
-                self._log(f"[ACP MAIN] セッションを再開しました: {self.session_id[:16]}")
+                cur_hash = self._instructions_hash()
+                changed = bool(cur_hash) and self._saved_instructions_hash != cur_hash
+                self._need_instructions = changed
+                self._instructions_updated = changed
+                if changed:
+                    self._log(
+                        f"[ACP MAIN] セッションを再開しました（プロンプト更新を検知したため最新指示を再送します）: {self.session_id[:16]}"
+                    )
+                else:
+                    self._log(f"[ACP MAIN] セッションを再開しました: {self.session_id[:16]}")
             except Exception as exc:
                 self._log(f"[ACP MAIN] セッション再開に失敗したので新規作成します: {exc}")
                 res = None
@@ -212,7 +220,9 @@ class AcpMainSession(_AcpTransport):
                 raise RuntimeError("ACP session/new が sessionId を返しませんでした")
             self.session_id = sid
             res = created
+            self._saved_instructions_hash = ""
             self._need_instructions = True
+            self._instructions_updated = False
             self._save_session()
         if self.model:
             assert self.session_id is not None
@@ -318,15 +328,22 @@ class AcpMainSession(_AcpTransport):
         await super()._handle_request(msg)
 
     # ---- turn --------------------------------------------------------------
-    def _wrap_prompt(self, prompt: str) -> str:
+    def _wrap_prompt(self, prompt: str) -> tuple[str, bool]:
         if self.system_prompt and (
             self._need_instructions or self._turns_since_instructions >= _MAIN_INSTRUCTIONS_EVERY
         ):
             self._need_instructions = False
             self._turns_since_instructions = 0
-            note = ACP_MAIN_READONLY_TOOLS_NOTE if self.readonly_tools else ACP_MAIN_NO_TOOLS_NOTE
-            return f"<instructions>\n{self.system_prompt}{note}</instructions>\n\n{prompt}"
-        return prompt
+            body = self._effective_instructions()
+            if self._instructions_updated:
+                self._instructions_updated = False
+                update_note = (
+                    "※システム指示・応答方針が更新されました。"
+                    "過去の会話履歴にある旧ルールや過去の出力スタイルより、以下の最新指示を最優先で厳守してください。\n\n"
+                )
+                return f"<instructions>\n{update_note}{body}</instructions>\n\n{prompt}", True
+            return f"<instructions>\n{body}</instructions>\n\n{prompt}", True
+        return prompt, False
 
     async def send(
         self,
@@ -348,7 +365,8 @@ class AcpMainSession(_AcpTransport):
             try:
                 await self._ensure_started()
                 assert self.session_id is not None
-                text = self._wrap_prompt(prompt)
+                was_updated = self._instructions_updated
+                text, sent_instructions = self._wrap_prompt(prompt)
                 self._turns_since_instructions += 1
                 self._collecting = True
                 try:
@@ -358,6 +376,9 @@ class AcpMainSession(_AcpTransport):
                     )
                 except Exception as exc:
                     self._collecting = False
+                    if sent_instructions:
+                        self._need_instructions = True
+                        self._instructions_updated = was_updated
                     stderr = await _stderr_tail(self._stderr_task) if self.proc.returncode is not None else ""
                     await self._shutdown()
                     if self._cancel_requested:
@@ -371,17 +392,34 @@ class AcpMainSession(_AcpTransport):
                 stop = str(res_dict.get("stopReason") or "")
                 full_text = "".join(self._chunks).strip()
                 if self._cancel_requested or stop == "cancelled":
+                    if sent_instructions:
+                        self._need_instructions = True
+                        self._instructions_updated = was_updated
                     return self._result(full_text, cancelled=True)
                 if res_dict.get("isError") or res_dict.get("error"):
+                    if sent_instructions:
+                        self._need_instructions = True
+                        self._instructions_updated = was_updated
                     err_detail = str(res_dict.get("error") or full_text or "ACP session/prompt error")
                     self._log(f"[ACP API ERR] {err_detail[:500]}")
                     raise RuntimeError(f"ACP error: {err_detail}")
                 if stop and stop not in ("end_turn", "max_tokens", "max_turn_requests"):
+                    if sent_instructions:
+                        self._need_instructions = True
+                        self._instructions_updated = was_updated
                     err_detail = f"ACP stopReason={stop}" + (f": {full_text[:300]}" if full_text else "")
                     self._log(f"[ACP ERR] {err_detail[:500]}")
                     raise RuntimeError(err_detail)
                 if not full_text:
+                    if sent_instructions:
+                        self._need_instructions = True
+                        self._instructions_updated = was_updated
                     raise RuntimeError("ACP agent returned an empty response")
+                if sent_instructions:
+                    cur_hash = self._instructions_hash()
+                    if cur_hash and cur_hash != self._saved_instructions_hash:
+                        self._saved_instructions_hash = cur_hash
+                        self._save_session()
                 if self._parser is not None and self._on_speak is not None:
                     for phrase in self._parser.flush():
                         self._spoken.append(phrase)

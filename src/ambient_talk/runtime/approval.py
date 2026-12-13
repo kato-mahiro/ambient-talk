@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from typing import Any
 
@@ -24,21 +25,58 @@ class ApprovalMixin:
         self.cues.play("approval")
         self._log(f"[⚠️ 承認待ち] [{req.task_id}] {req.detail} ({req.reason})")
         self._log("  -> 声で「いいよ / だめ」 または Ctrl+Y(許可) / Ctrl+N(拒否)")
+        speak_task = asyncio.create_task(self._speak_permission_prompt_when_free(req))
         try:
-            await self._speak_permission_prompt_when_free(req)
             return await req.future
         finally:
+            if not speak_task.done():
+                # Allow an already-finished or silent waiter to exit promptly without blocking approval.
+                speak_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
             self._spoken_permission_ids.discard(req.request_id)
             try:
                 self._pending_permissions.remove(req)
             except ValueError:
                 pass
 
-    async def _speak_permission_prompt_when_free(self, req: PermissionRequest) -> None:
-        """Voice the permission prompt without talking over a reply, the owner or a report.
+    def _resolve_permission_task_goal(self, req: PermissionRequest) -> str:
+        goal = (req.task_goal or "").strip()
+        if goal:
+            return goal
+        mgr = getattr(self, "opus_manager", None)
+        t_obj = mgr.tasks.get(req.task_id) if mgr is not None else None
+        return (getattr(t_obj, "goal", "") or "").strip()
 
-        Highest-priority speech: it only waits for a short silence (and for earlier prompts),
-        and is spoken anyway after ``permission_prompt_max_wait_sec``.
+    def _build_permission_ask_prompt(self, req: PermissionRequest) -> str:
+        task_goal = self._resolve_permission_task_goal(req)
+        raw_input_preview = ""
+        if req.tool_input:
+            try:
+                raw_input_preview = json.dumps(req.tool_input, ensure_ascii=False)[:400]
+            except Exception:
+                raw_input_preview = str(req.tool_input)[:400]
+        input_line = f"引数抜粋: {raw_input_preview}\n" if raw_input_preview else ""
+        return (
+            "[PERMISSION_REQUEST]\n"
+            f"タスクID: {req.task_id}\n"
+            f"何のための作業か（タスク目的）: {task_goal or '(不明)'}\n"
+            f"承認が必要な理由: {req.reason}\n"
+            f"ツール名: {req.tool_name}\n"
+            f"実行内容の詳細: {req.detail}\n"
+            f"{input_line}\n"
+            "裏エージェントが上記の操作を実行する前に、オーナーの承認が必要です。\n"
+            "【応答方針・喋り方】（ひらがな表記・口調・長さ）に従い、次の3点をわかりやすく <speak>...</speak> で伝えて確認してください:\n"
+            "1. 何のための作業か（目的）\n"
+            "2. どんな処理を実行しようとしているか（長いコード・URL・英語名は噛み砕いて簡潔に説明）\n"
+            "3. 実行してよいか（「いいよ」か「だめ」で答えてもらう）\n"
+            "※このターンでは <approve_tool/>・<deny_tool/>・<dispatch_task> は出力せず、<speak> だけで確認してください。"
+        )
+
+    async def _speak_permission_prompt_when_free(self, req: PermissionRequest) -> None:
+        """Voice the permission prompt via the main agent so it explains purpose & action naturally.
+
+        Highest-priority speech: waits for a short silence (and for earlier prompts),
+        and is spoken anyway after ``permission_prompt_max_wait_sec``. Falls back to a short
+        local line if the main agent is unavailable or fails.
         """
         silence = float(getattr(self.settings, "permission_prompt_silence_sec", 1.0))
         max_wait = float(getattr(self.settings, "permission_prompt_max_wait_sec", 20.0))
@@ -60,9 +98,46 @@ class ApprovalMixin:
             self._log("[ARBITER] 権限確認を優先するため、報告の確認を保留に戻しました")
         if forced:
             self._log("[ARBITER] 沈黙待ちが上限に達したため権限確認を発話します")
-        prompt_spoken = f"ちょっと確認していい？{req.spoken_summary} いいよか、だめで教えてね。"
-        self._spoken_permission_ids.add(req.request_id)
-        await self._say(prompt_spoken)
+
+        spoken_any = False
+
+        async def _on_speak(seg: str) -> None:
+            nonlocal spoken_any
+            if req.future.done():
+                return
+            if not spoken_any:
+                spoken_any = True
+                self._spoken_permission_ids.add(req.request_id)
+            self.echo_guard.record_ai_speech(seg)
+            self._log(f"  🤖 <speak> {seg}")
+            self._emit_chat("ai", self.settings.agent_name, seg)
+            await self.tts.enqueue(seg)
+
+        send_fn = getattr(getattr(self, "claude_main", None), "send", None)
+        if callable(send_fn):
+            prompt = self._build_permission_ask_prompt(req)
+            try:
+                res = await send_fn(prompt, silent_mode=False, on_speak=_on_speak)
+                if res.spoken_segments and not req.future.done():
+                    now_reply = time.monotonic()
+                    self._last_ai_reply_ts = now_reply
+                    self._ai_dialogue_history.append(
+                        {
+                            "role": "ai",
+                            "speaker_label": "AI",
+                            "text": " ".join(res.spoken_segments),
+                            "ts": now_reply,
+                        }
+                    )
+            except Exception as exc:
+                self._log(
+                    f"[PERM ASK ERR] メインエージェントによる確認文生成に失敗したため定型文へフォールバック: {exc}"
+                )
+
+        if not spoken_any and not req.future.done():
+            prompt_spoken = f"ちょっと かくにん して いい？{req.spoken_summary} いいよ か、だめ で おしえてね。"
+            self._spoken_permission_ids.add(req.request_id)
+            await self._say(prompt_spoken)
 
     async def resolve_permission(
         self,
@@ -78,80 +153,30 @@ class ApprovalMixin:
         label = "✅ 許可" if allow else "🛑 拒否"
         self._log(f"[PERM {label}] ({source}) [{req.task_id}] {req.detail}")
         if speak_ack:
-            ack = "了解、実行するね。" if allow else "わかった、やめておくね。"
+            ack = "りょうかい、じっこう するね。" if allow else "わかった、やめて おくね。"
             self.echo_guard.record_ai_speech(ack)
             self._log(f"  🤖 <speak> {ack}")
             self._emit_chat("ai", self.settings.agent_name, ack)
             await self.tts.enqueue(ack)
         return True
 
-    # A dispatch goal that touches these paths/words edits ambient-talk itself.
-    _SELF_MODIFY_PATH_MARKERS = (
-        "src/ambient_talk/",
-        ".ambient-talk/",
-        ".env",
-        "pyproject.toml",
-        "config.py",
-        "orchestrator.py",
-        "agents/",
-        "cli/",
-        "perception/",
-        "runtime/",
-        "storage/",
-        "stt/",
-        "tools/",
-        "tts/",
-        "tui/",
-        "response.md",
-        "project.md",
-        "agents.md",
-    )
-    _SELF_MODIFY_WORDS = ("設定", "実装", "コード", "自己改変")
-
-    @classmethod
-    def _is_self_modification_goal(cls, goal: str) -> bool:
-        """True when the task looks like it rewrites ambient-talk's own config/code."""
-        text = (goal or "").lower()
-        if any(marker in text for marker in cls._SELF_MODIFY_PATH_MARKERS):
-            return True
-        return any(word in text for word in cls._SELF_MODIFY_WORDS)
-
-    async def _confirm_subagent_action(
-        self, kind: str, label: str, *, self_modification: bool = False
-    ) -> bool:
+    async def _confirm_subagent_action(self, kind: str, label: str) -> bool:
         """Voice intent check before starting/stopping a sub-agent.
 
-        ``kind`` is "start" or "stop". Speaks one short line ("○○を裏で動かすね。いい？")
-        and waits for a spoken yes/no. Timeout counts as "no": nothing starts or stops
-        without the owner's confirmation.
-
-        ``subagent_confirm_before_start`` is the blanket switch for every start, while
-        ``subagent_confirm_on_self_modify`` keeps self-modification tasks confirmed even when
-        ordinary starts run without asking.
+        ``kind`` is "start" or "stop". Speaks one short line and waits for a spoken yes/no.
+        Timeout counts as "no": nothing starts or stops without the owner's confirmation.
         """
-        if kind == "start":
-            enabled = self.settings.subagent_confirm_before_start or (
-                self_modification and self.settings.subagent_confirm_on_self_modify
-            )
-        else:
-            enabled = self.settings.subagent_confirm_before_stop
+        enabled = (
+            self.settings.subagent_confirm_before_start
+            if kind == "start"
+            else self.settings.subagent_confirm_before_stop
+        )
         if not enabled:
             return True
         short = " ".join((label or "この作業").split())
         if len(short) > 20:
             short = short[:20] + "…"
-        if kind == "stop":
-            spoken = f"「{short}」を止めていい？"
-        elif self_modification:
-            spoken = (
-                "これは わたし じしんの せっていや つくりを かえる しごと だから、"
-                "さきに かくにん させてね。"
-                f"「{short}」を かえる ために うらで うごかすよ。いい？"
-            )
-        else:
-            spoken = f"「{short}」について調べていい？"
-        if self_modification and kind == "start":
-            self._log(f"[SUBAGENT SELF-MOD] 自己改変タスクのため起動前に確認: {short}")
+        spoken = f"「{short}」を止めていい？" if kind == "stop" else f"「{short}」について調べていい？"
         fut: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
         self._pending_subagent_confirm = (kind, short, fut)
         action = "起動" if kind == "start" else "停止"
@@ -275,11 +300,23 @@ class ApprovalMixin:
             self._reports.accept()
             await self._report_task(task, approved=False)
             return
-        # If the owner is in front of the screen and the floor has been quiet, start reporting automatically.
-        faces = self.camera.get_recent_faces_snapshot(window_sec=5.0) if self.camera else []
-        owner_present = (self.camera is None) or self._has_owner_face(faces)
-        if owner_present:
-            self._log(f"[ARBITER] オーナーが画面前にいて静かなため {task.task_id} の報告を自動で開始します")
+        # While a conversation with the AI is still ongoing (within the window of the last real
+        # AI reply), report directly as soon as the current exchange goes quiet.
+        # Ambient listen-through utterances (<silent/>, which only bump _last_user_utterance_ts)
+        # and unanswered/declined arbiter prompts do NOT count as an active conversation.
+        direct_window = float(getattr(self.settings, "report_direct_after_dialogue_sec", 60.0))
+        last_ai_ts = float(getattr(self, "_last_ai_reply_ts", 0.0) or 0.0)
+        if last_ai_ts == float(getattr(self, "_last_non_dialogue_say_ts", -1.0) or -1.0):
+            last_ai_ts = 0.0
+        in_recent_dialogue = (
+            direct_window > 0
+            and last_ai_ts > 0
+            and (now - last_ai_ts) <= direct_window
+        )
+        if in_recent_dialogue:
+            self._log(
+                f"[ARBITER] 会話の続き（直前応答から {int(now - last_ai_ts)}秒）のため確認せず {task.task_id} の報告を開始します"
+            )
             self._reports.start_offer(entry, now, "")
             self._reports.accept()
             await self._report_task(task, approved=True)
@@ -291,7 +328,8 @@ class ApprovalMixin:
         )
         self._reports.start_offer(entry, now, text)
         self._log(f"[ARBITER] {task.task_id} の報告を確認します (残り {len(self._reports) - 1} 件)")
-        await self._say(text)
+        await self._say(text, history=False)
+        self._last_non_dialogue_say_ts = float(getattr(self, "_last_ai_reply_ts", 0.0) or 0.0)
         # Restart the answer timer from when the offer was voiced (approx. now).
         if self._reports.current is not None:
             self._reports.current.asked_at = time.monotonic()
@@ -330,12 +368,17 @@ class ApprovalMixin:
         if verdict == "discard":
             self._reports.discard()
             self._log(f"[ARBITER] {task.task_id} の報告は不要とのことなので破棄します")
-            await self._say("わかった、そのほうこくはやめておくね。")
+            await self._say("わかった、そのほうこくはやめておくね。", history=False)
+            self._last_non_dialogue_say_ts = float(getattr(self, "_last_ai_reply_ts", 0.0) or 0.0)
             return True
         if verdict == "later":
             outcome = self._reports.defer(now)
             self._log(f"[ARBITER] {task.task_id} の報告を{'破棄' if outcome == 'dropped' else '保留（次の沈黙で再確認）'}")
-            await self._say("わかった、またあとでね。" if outcome != "dropped" else "わかった、このほうこくはやめておくね。")
+            await self._say(
+                "わかった、またあとでね。" if outcome != "dropped" else "わかった、このほうこくはやめておくね。",
+                history=False,
+            )
+            self._last_non_dialogue_say_ts = float(getattr(self, "_last_ai_reply_ts", 0.0) or 0.0)
             return True
         # Unrelated / ambiguous: let the utterance go through normally and ask again at the
         # next quiet stretch (counts as an attempt so it can never loop forever).
@@ -401,9 +444,12 @@ class ApprovalMixin:
         req = self.active_permission
         if req is None:
             return ""
+        task_goal = self._resolve_permission_task_goal(req)
+        goal_line = f"  目的: {task_goal}\n" if task_goal else ""
         return (
             "【現在承認待ちの操作】\n"
             f"  タスク: {req.task_id} / ツール: {req.tool_name} / 理由: {req.reason}\n"
+            f"{goal_line}"
             f"  詳細: {req.detail}\n"
             "  ※ユーザーが明確に許可したら <approve_tool/>、拒否したら <deny_tool/> を出力してください。\n"
         )

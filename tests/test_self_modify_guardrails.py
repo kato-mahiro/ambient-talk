@@ -8,7 +8,6 @@ from ambient_talk.agents.instructions import load_project_config
 from ambient_talk.agents.permissions import classify_tool_permission
 from ambient_talk.agents.workspace import detect_project_root
 from ambient_talk.config import Settings
-from ambient_talk.runtime.approval import ApprovalMixin
 from ambient_talk.runtime.orchestrator import AmbientOrchestrator
 
 
@@ -26,32 +25,6 @@ def test_repo_provides_agent_agnostic_agents_md() -> None:
     assert "AGENTS.md" in pcfg.sources
     assert "パッケージ構成" in pcfg.repo_doc_summary
     assert "uv run pytest" in agents_md.read_text(encoding="utf-8")
-
-
-def test_self_modification_markers_match_current_package_layout() -> None:
-    markers = ApprovalMixin._SELF_MODIFY_PATH_MARKERS
-    assert "clients/" not in markers
-    assert "audio/" not in markers
-
-    positive_goals = [
-        "src/ambient_talk/runtime/barge_in.py の閾値を調整して",
-        "agents/presets.py に新しいプリセットを追加して",
-        "stt/soniox.py のタイムアウトを見直して",
-        "tts/echo_guard.py を改善して",
-        "perception/asd.py を確認して直して",
-        "tui/app.py のレイアウトを変更して",
-        "cli/__init__.py にフラグを追加して",
-        "storage/mysql_store.py を修正して",
-        ".ambient-talk/config.toml を更新して",
-        "pyproject.toml の依存関係を更新して",
-        "response.md の口調を変えて",
-        "AGENTS.md に手順を追記して",
-    ]
-    for goal in positive_goals:
-        assert ApprovalMixin._is_self_modification_goal(goal), f"should detect: {goal}"
-
-    assert not ApprovalMixin._is_self_modification_goal("今日の東京の天気を調べて")
-    assert not ApprovalMixin._is_self_modification_goal("Obsidian の買い物メモを読んで")
 
 
 def test_protected_self_root_guards_direct_edits_but_allows_worktree_and_reads(

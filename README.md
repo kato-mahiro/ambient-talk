@@ -7,17 +7,16 @@ PC の前で普通に話すだけで、呼びかけ・質問・会話の続き�
 
 ---
 
-## モード一覧（5 つの切り替え軸）
+## モード一覧（4 つの切り替え軸）
 
-`ambient-talk` の挙動は次の 5 つの軸で決まります。
+`ambient-talk` の挙動は次の 4 つの軸で決まります。
 
 | 軸 | モード / オプション | 内容 |
 |---|---|---|
 | **1. 稼働状態**（実行中） | **ACTIVE** ↔ **SLEEP**（`Ctrl+M` / 無音タイムアウト） | **ACTIVE**: 常時 STT で聞き取り・自律応答。<br>**SLEEP**: STT を止めて API コスト 0 にし、呼びかけ語か `Ctrl+M` で復帰（裏タスクは継続）。 |
-| **2. 画面 UI** | **デバッグ TUI**（既定） / **表情画面**（`--face`） | 既定はログ・裏タスク・顔スコア・承認待ち・テキスト入力欄を表示する監視/開発画面。<br>`--face` は大きな目のアニメーション＋チャット履歴の会話向け画面。 |
+| **2. 画面 UI** | **デバッグ TUI**（既定） / **表情画面**（`--face`） / **スマホ接続**（`--phone`） | 既定はログ・裏タスク・顔スコア・承認待ち・テキスト入力欄を表示する監視/開発画面。<br>`--face` は大きな目のアニメーション＋チャット履歴の会話向け画面。<br>`--phone` は Tailscale HTTPS の QR コードを表示し、スマホのマイク・スピーカー・ブラウザ Face UI から対話。 |
 | **3. 使うエージェント** | `--agent` / `--main-agent` / `--sub-agent` | `claude`（Claude Code CLI）、`opencode`、`acp`、ユーザー定義名（`agents.toml`）、または `"agy acp"` 等の ACP コマンド直接指定。メインと裏で別エージェントを混在可能。 |
-| **4. 応答判定方式** | **Direct**（既定 / `--no-jev`） / **Jev**（`--use-jev`） | **Direct**: メインエージェント自身が `<speak>` / `<silent/>` / `<wait/>` / `<stop_tts/>` を直接判定。<br>**Jev**: 軽量モデルで話しかけスコアを事前判定してからメインへ渡す。 |
-| **5. センサー入力** | **フル**（マイク＋カメラ） / `--no-camera` / `--no-mic` | カメラなし（音声のみ）や、マイクなし（TUI のテキスト入力のみで開発・テスト）にも対応。AEC は macOS=CoreAudio VPIO、Linux=PipeWire を自動利用。 |
+| **4. センサー入力** | **フル**（マイク＋カメラ） / `--no-camera` / `--no-mic` | カメラなし（音声のみ）や、マイクなし（TUI のテキスト入力のみで開発・テスト）にも対応。AEC は macOS=CoreAudio VPIO、Linux=PipeWire を自動利用。 |
 
 ---
 
@@ -29,6 +28,10 @@ uv run ambient-talk run
 
 # 2) 会話向けの表情画面で起動
 uv run ambient-talk run --face
+
+# 2b) スマホから対話（Tailscale HTTPS + QRコード + WebRTC スピーカーフォン）
+uv run ambient-talk run --phone
+uv run ambient-talk run --phone --phone-port 8443
 
 # 3) 別のプロジェクトフォルダを対象にして起動（対象リポジトリを汚さない）
 uv run ambient-talk run -C ~/Projects/my-app
@@ -83,9 +86,9 @@ uv run ambient-talk run --main-agent agy --sub-agent gemini
 
 | ファイル / 場所 | 役割 | 優先順位・備考 |
 |---|---|---|
-| `~/.ambient-talk/response.md` | **デフォルトの応答方針（喋り方・反応スタイル）** | 初回自動生成。個人好みの口調や長さはここに書く |
-| `<project>/.ambient-talk/response.md` | **プロジェクト固有の喋り方上書き** | 存在するときだけデフォルトより優先 |
-| `<project>/.ambient-talk/project.md` | **プロジェクト作業方針**（コード規約・進め方） | 喋り方とは独立して適用 |
+| `src/ambient_talk/prompts/*.md` | **アプリ同梱のシステムプロンプト** | `<speak>` / `<silent/>` 規約・裏エージェント共通ルール（配布・更新で自動追従） |
+| `~/.ambient-talk/response.md` | **応答方針（喋り方・表記・反応スタイル）** | 全プロジェクト共通・初回自動生成。ひらがな出力や口調・長さはここに書く |
+| `<project>/.ambient-talk/project.md` | **プロジェクト作業方針**（コード規約・進め方） | メイン・裏エージェント共通で適用（任意） |
 | `<project>/.ambient-talk/config.toml` | **プロジェクト別の既定エージェント・安全設定** | `CLI 引数 > config.toml > .env > 既定値` |
 | `<project>/AGENTS.md` | **エージェント共通の開発ガイド** | どのコーディングエージェントからも参照可能 |
 | `~/.ambient-talk/agents.toml` | **ユーザー定義エージェントプリセット** | 任意の ACP エージェントを短縮名で登録 |
@@ -135,7 +138,7 @@ flowchart LR
 - **OS**: macOS（Apple Silicon / Intel）または Linux（PipeWire + WirePlumber）
 - **Python**: 3.12（`>=3.12,<3.13`）と [uv](https://docs.astral.sh/uv/)
 - **エージェント CLI**: 利用したいものいずれか 1 つ以上（`claude` / `agy` / `opencode` / `gemini` 等、ログイン済み）
-- **API キー**: Soniox（音声認識）、Vercel AI Gateway（クラウド TTS・Jev 用。ローカル TTS のみなら任意）
+- **API キー**: Soniox（音声認識）、Vercel AI Gateway（クラウド TTS・返答待ち相槌判定用。ローカル TTS のみなら任意）
 - **任意**: Docker + Docker Compose（MySQL 8 発話ログ保存用）、Web カメラ（`--no-camera` で省略可）
 
 ### セットアップ手順
@@ -220,20 +223,19 @@ pactl list short sources | grep ambient_aec_source
 | `Ctrl+M` | ACTIVE / SLEEP モード切替 |
 | `Ctrl+S` | TTS 再生を即停止（バージイン） |
 | `Ctrl+Y` / `Ctrl+N` | 承認待ちの操作・裏タスクを 許可 / 拒否 |
-| `Ctrl+↑` / `Ctrl+↓` | 話しかけ閾値を調整（±0.05） |
 | `Ctrl+←` / `Ctrl+→` | ASD 口動き閾値を調整（±0.20） |
 | `Ctrl+Q` | 終了 |
 
 ### サブコマンド一覧
 | コマンド | 用途 |
 |---|---|
-| `ambient-talk run` | 本体起動（`--face`, `--agent`, `--main-agent`, `--sub-agent`, `--model`, `--sub-model`, `--trust-agent`, `-C/--dir`, `--no-camera`, `--no-mic`, `--use-jev`, `--no-jev`, `--session`, `--new-session`, `--device`, `--camera`, `--workspace`） |
+| `ambient-talk run` | 本体起動（`--face`, `--agent`, `--main-agent`, `--sub-agent`, `--model`, `--sub-model`, `--trust-agent`, `-C/--dir`, `--no-camera`, `--no-mic`, `--session`, `--new-session`, `--device`, `--camera`, `--workspace`） |
 | `ambient-talk check` | 環境・API・AEC・エージェント実行ファイル・ACP 起動設定の一括チェック（`--skip-claude` 対応） |
 | `ambient-talk diag-turns` | 直近ターンの遅延・エコー・バージイン・エラー診断（`--last 10`, `--errors`, `--type turn\|barge_in\|tts_synth`, `--outcome ...`, `--json`, `--fixture`） |
 | `ambient-talk db-recent` / `db-search` | MySQL 発話ログの直近取得（`--minutes 10`）および ngram 全文検索 |
 | `ambient-talk stt-test` | マイク→Soniox 文字起こし単体テスト（`--list-devices` でマイク番号確認） |
 | `ambient-talk tts-test` | TTS 音声合成テスト・声比較（`--backend gateway\|supertonic\|kokoro`, `--compare`, `--no-play`） |
-| `ambient-talk cam-test` / `asd-test` / `jev-test` | カメラ顔認識 / LR-ASD 発話判定 / Jev スコアの単体テスト |
+| `ambient-talk cam-test` / `asd-test` | カメラ顔認識 / LR-ASD 発話判定の単体テスト |
 
 ---
 
@@ -250,10 +252,9 @@ pactl list short sources | grep ambient_aec_source
 | `ACP_TRUST_UNVERIFIED_AGENT` | `false` | 未検証の汎用 ACP エージェントを許可するか |
 | `CLAUDE_MAIN_MODEL` / `CLAUDE_SUB_MODEL` | `sonnet` / `opus` | Claude バックエンド時のメイン・裏モデル |
 | `SONIOX_API_KEY` | (空) | Soniox リアルタイム STT の API キー |
-| `AI_GATEWAY_API_KEY` | (空) | Vercel AI Gateway の API キー（クラウド TTS / Jev 用） |
+| `AI_GATEWAY_API_KEY` | (空) | Vercel AI Gateway の API キー（クラウド TTS / 返答待ち相槌判定用） |
 | `TTS_BACKEND` | `gateway` | `gateway` / `supertonic` / `kokoro` / `voicevox` |
 | `MACOS_AEC_ENABLED` | `true` | macOS ネイティブ VoiceProcessingIO AEC の有効/無効 |
-| `USE_JEV` | `false` | `false`=Direct 判定（既定）、`true`=Jev 事前フィルタ |
 | `ACTIVE_TIMEOUT_SECONDS` | `600` | 無音でこの秒数経過すると自動 SLEEP |
 | `BARGE_IN_ON_OWNER_MOUTH` / `BARGE_IN_MIN_CHARS` | `true` / `4` | オーナー発話による TTS 即停止条件 |
 | `PERMISSION_TIMEOUT_SEC` | `90` | 承認待ちを放置したときの自動拒否秒数 |

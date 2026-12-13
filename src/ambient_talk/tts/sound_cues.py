@@ -8,6 +8,7 @@ import struct
 import subprocess
 import tempfile
 import wave
+from collections.abc import Callable
 from pathlib import Path
 
 SAMPLE_RATE = 24000
@@ -55,11 +56,18 @@ def write_cue_wav(path: Path, name: str, volume: float = 0.15) -> bool:
 class SoundCuePlayer:
     """Fire-and-forget cue playback via pw-play / paplay (Linux) or afplay (macOS). Never raises."""
 
-    def __init__(self, enabled: bool = True, volume: float = 0.15, cache_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        enabled: bool = True,
+        volume: float = 0.15,
+        cache_dir: Path | None = None,
+        on_samples: Callable[[list[float], int], None] | None = None,
+    ) -> None:
         self.enabled = enabled
         self.volume = volume
         self._dir = cache_dir or Path(tempfile.gettempdir()) / "ambient-talk-cues"
         self._player = shutil.which("pw-play") or shutil.which("paplay") or shutil.which("afplay")
+        self._on_samples = on_samples
 
     def _wav(self, name: str) -> Path | None:
         path = self._dir / f"{name}_{int(self.volume * 1000)}.wav"
@@ -71,7 +79,18 @@ class SoundCuePlayer:
 
     def play(self, name: str) -> bool:
         """Start playback asynchronously. Returns True if a player was spawned."""
-        if not self.enabled or not self._player:
+        if not self.enabled:
+            return False
+        if self._on_samples is not None:
+            try:
+                samples = synth_cue(name, self.volume)
+                if not samples:
+                    return False
+                self._on_samples(samples, SAMPLE_RATE)
+                return True
+            except Exception:  # noqa: BLE001 - cues must never break the app
+                return False
+        if not self._player:
             return False
         try:
             wav = self._wav(name)

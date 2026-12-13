@@ -1,1 +1,1 @@
-"""Runtime orchestration layer connecting perception, Jev, Claude Code, TTS, and MySQL."""
+"""Runtime orchestration layer connecting perception, main/sub agents, TTS, and MySQL."""

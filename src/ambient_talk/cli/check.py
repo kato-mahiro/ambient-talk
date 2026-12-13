@@ -10,7 +10,6 @@ import aiomysql
 from ..agents.acp_transport import AcpUnsafeConfigError, build_agent_launch
 from ..agents.claude_session import run_claude_probe
 from ..agents.instructions import ProjectConfig, ResponseStyle
-from ..agents.jev import JevClient
 from ..agents.presets import (
     AgentSelectionError,
     describe_configured_agents,
@@ -45,8 +44,7 @@ async def _check_all(
     if work_dir is not None:
         print(f"[INFO] Target directory: {work_dir}")
     if response_style is not None:
-        scope = "project override" if response_style.is_project_override else "default"
-        print(f"[INFO] Response style ({scope}): {response_style.source}")
+        print(f"[INFO] Response style: {response_style.source}")
     if project_config is not None:
         sources = ", ".join(project_config.sources) if project_config.sources else "none"
         print(f"[INFO] Project policy/config: {sources}")
@@ -96,34 +94,7 @@ async def _check_all(
                 print(f"[FAIL] Soniox ({candidate}): {exc}")
                 break
 
-    # 3. Jev (Vercel AI Gateway)
-    if not settings.ai_gateway_api_key:
-        print("[SKIP] Jev (Vercel AI Gateway): AI_GATEWAY_API_KEY is empty in .env")
-    else:
-        try:
-            t0 = time.perf_counter()
-            jev = JevClient(settings.ai_gateway_api_key, settings.jev_endpoint, settings.jev_model)
-            scores = await jev.evaluate(
-                {
-                    "context": {"location": "home_desk", "snr_db": 25.0},
-                    "faces": [{"face_id": "face_owner", "looking_at_cam": True, "mouth_moving": True}],
-                    "audio": {
-                        "speaker_label": "S1",
-                        "speaker_label_scope": "ephemeral_session_only",
-                    },
-                    "recent_turns": [],
-                    "current_utterance": {"raw": "今日の予定を教えて", "kana": "きょうのよていをおしえて"},
-                }
-            )
-            ms = (time.perf_counter() - t0) * 1000
-            print(
-                f"[OK]   Jev: addressed={scores.is_addressed:.2f} complete={scores.is_turn_complete:.2f} "
-                f"log={scores.is_meaningful_log:.2f} proactive={scores.needs_proactive_action:.2f} ({ms:.0f}ms)"
-            )
-        except Exception as exc:
-            print(f"[FAIL] Jev: {exc}")
-
-    # 4. TTS (Vercel AI Gateway Cloud TTS / Supertonic-3 / Kokoro / VOICEVOX)
+    # 3. TTS (Vercel AI Gateway Cloud TTS / Supertonic-3 / Kokoro / VOICEVOX)
     try:
         t0 = time.perf_counter()
         backend = settings.tts_backend.lower()

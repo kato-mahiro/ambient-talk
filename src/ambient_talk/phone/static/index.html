@@ -1,0 +1,914 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>ambient-talk</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #11151c;
+    --face-bg: #0a1214;
+    --chat-bg: #0d1117;
+    --border: #21262d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #5fd4c4;
+    --danger: #f85149;
+    --warn-bg: #4a2c00;
+    --warn-border: #d29922;
+    --warn-text: #ffd33d;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100dvh;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", "Segoe UI", sans-serif;
+    overflow: hidden;
+  }
+  .app {
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .status-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+    flex-shrink: 0;
+  }
+  .status-left, .status-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #6e7681;
+    flex-shrink: 0;
+  }
+  .dot.ok { background: #3fb950; box-shadow: 0 0 8px rgba(63, 185, 80, 0.7); }
+  .dot.warn { background: #d29922; }
+  .dot.err { background: #f85149; }
+  .truncate {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .badge {
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: #1c2430;
+    color: var(--text);
+    font-size: 11px;
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+  .badge.sleep { background: #222933; color: #8b949e; }
+  .badge.sub { background: #143322; color: #7fe08f; }
+
+  .approval-bar {
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    background: var(--warn-bg);
+    border-bottom: 2px solid var(--warn-border);
+    color: var(--warn-text);
+    flex-shrink: 0;
+  }
+  .approval-bar.visible { display: flex; }
+  .approval-title { font-size: 13px; font-weight: 700; }
+  .approval-desc { font-size: 12px; color: #ffe9a8; line-height: 1.4; word-break: break-word; }
+  .approval-actions { display: flex; gap: 10px; }
+  .approval-actions button {
+    flex: 1;
+    padding: 10px 12px;
+    border: none;
+    border-radius: 10px;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .btn-allow { background: #2ea043; color: #ffffff; }
+  .btn-deny { background: #da3633; color: #ffffff; }
+
+  .face-wrap {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    margin: 10px 12px 6px;
+    padding: 12px 10px 8px;
+    border: 1.5px solid #1f3b3a;
+    border-radius: 16px;
+    background: var(--face-bg);
+    flex-shrink: 0;
+    transition: border-color 0.25s ease;
+  }
+  #face-canvas {
+    width: min(100%, 340px);
+    height: auto;
+    aspect-ratio: 340 / 138;
+    image-rendering: pixelated;
+    display: block;
+  }
+  .face-meta {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    margin-top: 4px;
+    font-size: 12px;
+    min-height: 18px;
+  }
+  .face-deco {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    letter-spacing: 1px;
+    min-width: 64px;
+    text-align: center;
+  }
+  .face-label {
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .connect-overlay {
+    margin-top: 8px;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+  }
+  .connect-overlay.hidden { display: none; }
+  .btn-connect {
+    width: 100%;
+    max-width: 280px;
+    padding: 12px 18px;
+    border: none;
+    border-radius: 12px;
+    background: #1f8a7c;
+    color: #ffffff;
+    font-size: 15px;
+    font-weight: 700;
+    cursor: pointer;
+    box-shadow: 0 4px 16px rgba(31, 138, 124, 0.35);
+  }
+  .btn-connect:active { transform: scale(0.98); }
+  .connect-hint { font-size: 11px; color: var(--muted); text-align: center; }
+
+  .live-stt {
+    padding: 4px 14px;
+    min-height: 24px;
+    font-size: 12px;
+    color: #39c5cf;
+    background: var(--bg);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .chat {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    padding: 8px 14px 12px;
+    border-top: 1px solid var(--border);
+    background: var(--chat-bg);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .chat-empty { color: #6e7681; font-size: 13px; text-align: center; margin-top: 16px; }
+  .msg {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 14px;
+    line-height: 1.45;
+    word-break: break-word;
+  }
+  .msg-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .msg-speaker { font-weight: 700; }
+  .msg.ai .msg-speaker { color: #ff9ec8; }
+  .msg.user .msg-speaker { color: #6fdcf0; }
+  .msg.system { opacity: 0.72; font-size: 12px; }
+  .msg.system .msg-speaker { color: #8b949e; }
+  .msg-body {
+    padding: 6px 10px;
+    border-radius: 10px;
+    background: #141a23;
+    color: var(--text);
+  }
+  .msg.ai .msg-body { background: #1c1622; border-left: 2px solid #ff9ec8; }
+  .msg.user .msg-body { background: #111f27; border-left: 2px solid #6fdcf0; }
+  .msg.system .msg-body { background: transparent; padding: 0 2px; color: #8b949e; }
+
+  .controls {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 12px 10px;
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .input-row {
+    display: flex;
+    gap: 8px;
+  }
+  .input-row input {
+    flex: 1;
+    min-width: 0;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid #30363d;
+    background: #0d1117;
+    color: var(--text);
+    font-size: 15px;
+    outline: none;
+  }
+  .input-row input:focus { border-color: var(--accent); }
+  .btn-send {
+    padding: 0 14px;
+    border: none;
+    border-radius: 10px;
+    background: #1f6feb;
+    color: #fff;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .btn-row {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+  }
+  .ctl-btn {
+    padding: 9px 4px;
+    border-radius: 10px;
+    border: 1px solid #30363d;
+    background: #161b22;
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: center;
+  }
+  .ctl-btn:active { opacity: 0.75; }
+  .ctl-btn.active { background: #3b1d22; border-color: #f85149; color: #ffaba8; }
+  .ctl-btn.sleep-on { background: #1d2633; border-color: #6e8a8a; color: #9ec0c0; }
+  .ctl-btn.connected { background: #132c22; border-color: #2ea043; color: #7fe08f; }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="status-bar">
+    <div class="status-left">
+      <span id="conn-dot" class="dot"></span>
+      <span id="conn-text" class="truncate">接続待機中</span>
+    </div>
+    <div class="status-right">
+      <span id="sub-badge" class="badge sub" style="display:none;">裏 0</span>
+      <span id="mode-badge" class="badge">ACTIVE</span>
+      <span id="dir-label" class="truncate" style="max-width:92px;"></span>
+    </div>
+  </div>
+
+  <div id="approval-bar" class="approval-bar">
+    <div id="approval-title" class="approval-title">ツール実行の承認待ち</div>
+    <div id="approval-desc" class="approval-desc"></div>
+    <div class="approval-actions">
+      <button id="btn-allow" class="btn-allow" type="button">許可する</button>
+      <button id="btn-deny" class="btn-deny" type="button">拒否する</button>
+    </div>
+  </div>
+
+  <div id="face-wrap" class="face-wrap">
+    <canvas id="face-canvas" width="340" height="138"></canvas>
+    <div class="face-meta">
+      <span id="face-deco" class="face-deco"></span>
+      <span id="face-label" class="face-label">待機中</span>
+    </div>
+    <div id="connect-overlay" class="connect-overlay">
+      <button id="btn-connect" class="btn-connect" type="button">通話をつなぐ（スピーカーフォン）</button>
+      <div id="connect-hint" class="connect-hint">マイクとスピーカーを有効にして会話を開始します</div>
+    </div>
+  </div>
+
+  <div id="live-stt" class="live-stt"></div>
+
+  <div id="chat" class="chat">
+    <div class="chat-empty">(会話はここに表示されます)</div>
+  </div>
+
+  <div class="controls">
+    <form id="text-form" class="input-row">
+      <input id="text-input" type="text" placeholder="テキストで話しかける…" autocomplete="off">
+      <button class="btn-send" type="submit">送信</button>
+    </form>
+    <div class="btn-row">
+      <button id="btn-mute" class="ctl-btn" type="button">マイク ON</button>
+      <button id="btn-stop" class="ctl-btn" type="button">音声停止</button>
+      <button id="btn-mode" class="ctl-btn" type="button">SLEEP</button>
+      <button id="btn-call" class="ctl-btn" type="button">接続</button>
+    </div>
+  </div>
+</div>
+
+<audio id="remote-audio" autoplay playsinline></audio>
+
+<script>
+(() => {
+  // Capture token from URL once, then hide it from the address bar.
+  const params = new URLSearchParams(window.location.search);
+  const TOKEN = params.get("token") || "";
+  if (TOKEN && window.history && window.history.replaceState) {
+    const cleanUrl = window.location.pathname;
+    window.history.replaceState({}, document.title, cleanUrl);
+  }
+
+  const els = {
+    connDot: document.getElementById("conn-dot"),
+    connText: document.getElementById("conn-text"),
+    subBadge: document.getElementById("sub-badge"),
+    modeBadge: document.getElementById("mode-badge"),
+    dirLabel: document.getElementById("dir-label"),
+    approvalBar: document.getElementById("approval-bar"),
+    approvalTitle: document.getElementById("approval-title"),
+    approvalDesc: document.getElementById("approval-desc"),
+    btnAllow: document.getElementById("btn-allow"),
+    btnDeny: document.getElementById("btn-deny"),
+    faceWrap: document.getElementById("face-wrap"),
+    canvas: document.getElementById("face-canvas"),
+    faceDeco: document.getElementById("face-deco"),
+    faceLabel: document.getElementById("face-label"),
+    connectOverlay: document.getElementById("connect-overlay"),
+    btnConnect: document.getElementById("btn-connect"),
+    connectHint: document.getElementById("connect-hint"),
+    liveStt: document.getElementById("live-stt"),
+    chat: document.getElementById("chat"),
+    textForm: document.getElementById("text-form"),
+    textInput: document.getElementById("text-input"),
+    btnMute: document.getElementById("btn-mute"),
+    btnStop: document.getElementById("btn-stop"),
+    btnMode: document.getElementById("btn-mode"),
+    btnCall: document.getElementById("btn-call"),
+    remoteAudio: document.getElementById("remote-audio"),
+  };
+
+  // ---- Face pixel-art renderer (mirrors src/ambient_talk/tui/face_art.py) ----
+  const EYE_W = 17, EYE_H = 9;
+  const SCLERA_COLOR = "#d8f6ee";
+  const SHINE_COLOR = "#ffffff";
+  const STATE_COLORS = {
+    idle: ["#5fd4c4", "#12595a"],
+    listening: ["#6fdcf0", "#0e5f78"],
+    thinking: ["#b9a2ff", "#4b3a99"],
+    speaking: ["#ff9ec8", "#8a2f5c"],
+    subagent: ["#7fe08f", "#1f6b35"],
+    approval: ["#ffd866", "#8a6410"],
+    sleep: ["#6e8a8a", "#3d4f50"],
+  };
+
+  let uiState = {
+    face_state: "idle",
+    label: "待機中",
+    mode: "ACTIVE",
+    soniox_connected: false,
+    tts_speaking: false,
+    busy: false,
+    running_tasks: [],
+    pending_permission: null,
+    muted: false,
+    phone_connected: false,
+    work_dir_name: "",
+  };
+  let tick = 0;
+
+  function blinkOpenness(t, period) {
+    const ph = t % period;
+    if (ph === 0) return 0.0;
+    if (ph === 1 || ph === period - 1) return 0.5;
+    return 1.0;
+  }
+
+  function eyeParams(state, t) {
+    if (state === "sleep") return { openness: 0, dx: 0, dy: 0, scale: 1, happy: false };
+    if (state === "approval") {
+      const dx = (t % 24 < 6) ? (((Math.floor(t / 3) % 2) === 0) ? -1.5 : 1.5) : 0;
+      return { openness: 1, dx, dy: 0, scale: 0.7, happy: false };
+    }
+    if (state === "thinking") {
+      const ang = 2 * Math.PI * (t % 12) / 12;
+      return { openness: 0.85, dx: 3.0 * Math.cos(ang), dy: 1.4 * Math.sin(ang), scale: 0.9, happy: false };
+    }
+    if (state === "speaking") {
+      const m = t % 40;
+      if (m >= 20 && m < 24) return { openness: 0, dx: 0, dy: 0, scale: 1, happy: true };
+      return { openness: blinkOpenness(t, 31), dx: 0, dy: 0, scale: 1.05, happy: false };
+    }
+    if (state === "listening") {
+      return { openness: Math.max(0.5, blinkOpenness(t, 47)), dx: 0, dy: -0.3, scale: 1.2, happy: false };
+    }
+    if (state === "subagent") {
+      const ph = t % 36;
+      const dx = (ph >= 10 && ph < 24) ? 3.0 : 0;
+      const dy = (ph >= 10 && ph < 24) ? 0.8 : 0;
+      return { openness: blinkOpenness(t, 36), dx, dy, scale: 1, happy: false };
+    }
+    let dx = 0;
+    const ph = t % 80;
+    if (ph >= 25 && ph < 35) dx = -3.0;
+    else if (ph >= 50 && ph < 58) dx = 3.0;
+    let openness = blinkOpenness(t, 28);
+    if (t % 84 === 3) openness = 0;
+    return { openness, dx, dy: 0, scale: 1, happy: false };
+  }
+
+  function renderEyeGrid(p) {
+    const cx = (EYE_W - 1) / 2, cy = (EYE_H - 1) / 2;
+    const rx = EYE_W / 2, ry = EYE_H / 2;
+    const grid = Array.from({ length: EYE_H }, () => Array(EYE_W).fill(" "));
+    const put = (x, y, c) => { if (y >= 0 && y < EYE_H && x >= 0 && x < EYE_W) grid[y][x] = c; };
+
+    if (p.happy) {
+      for (let x = 2; x < EYE_W - 2; x++) {
+        const off = Math.abs(x - cx) / rx;
+        const y = Math.round(cy - 1 + off * off * 3);
+        put(x, y, "L");
+        if (off < 0.8) put(x, y + 1, "L");
+      }
+      return grid;
+    }
+    if (p.openness <= 0.15) {
+      for (let x = 2; x < EYE_W - 2; x++) {
+        const off = Math.abs(x - cx) / rx;
+        put(x, Math.round(cy - 1 + (1 - off * off) * 1.6), "L");
+      }
+      return grid;
+    }
+    const ryEff = Math.max(1.5, ry * Math.max(0.55, p.openness));
+    const inside = (x, y) => ((x - cx) / rx) ** 2 + ((y - cy) / ryEff) ** 2 <= 1.0;
+    const px = cx + p.dx * 0.8, py = cy + p.dy;
+    const prx = 4.6 * p.scale, pry = 2.5 * p.scale;
+
+    for (let y = 0; y < EYE_H; y++) {
+      for (let x = 0; x < EYE_W; x++) {
+        if (!inside(x, y)) continue;
+        const border = !(inside(x - 1, y) && inside(x + 1, y) && inside(x, y - 1) && inside(x, y + 1));
+        if (border) grid[y][x] = "B";
+        else if (((x - px) / prx) ** 2 + ((y - py) / pry) ** 2 <= 1.0) grid[y][x] = "P";
+        else grid[y][x] = "W";
+      }
+    }
+    for (const [sx, sy] of [
+      [Math.round(px - prx / 2), Math.round(py - pry / 2)],
+      [Math.round(px + prx / 2), Math.round(py + pry / 2)],
+    ]) {
+      if (sy >= 0 && sy < EYE_H && sx >= 0 && sx < EYE_W && grid[sy][sx] === "P") {
+        grid[sy][sx] = "S";
+      }
+    }
+    return grid;
+  }
+
+  function decoText(state, t) {
+    if (state === "thinking") {
+      const n = t % 4;
+      return [0, 1, 2].map((i) => (i < n ? "●" : "○")).join(" ");
+    }
+    if (state === "sleep") return ["z", "z Z", "z Z z", "  Z z", "    z", ""][Math.floor(t / 2) % 6];
+    if (state === "listening") {
+      const bars = "▁▂▃▅▇▅▃▂";
+      return Array.from({ length: 7 }, (_, i) => bars[(t + i) % bars.length]).join("");
+    }
+    if (state === "approval") return (t % 4 < 2) ? "!! 承認待ち !!" : "   承認待ち   ";
+    if (state === "speaking") return ["♪", " ♪ ♫", "  ♫ ♪", "   ♪"][Math.floor(t / 2) % 4];
+    return "";
+  }
+
+  const ctx = els.canvas.getContext("2d");
+  function drawFace() {
+    const state = uiState.face_state || "idle";
+    const [borderColor, pupilColor] = STATE_COLORS[state] || STATE_COLORS.idle;
+    els.faceWrap.style.borderColor = borderColor;
+    els.faceDeco.style.color = borderColor;
+    els.faceDeco.textContent = decoText(state, tick);
+    els.faceLabel.textContent = uiState.label || "待機中";
+
+    const W = els.canvas.width, H = els.canvas.height;
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = "#0a1214";
+    ctx.fillRect(0, 0, W, H);
+
+    const p = eyeParams(state, tick);
+    const grid = renderEyeGrid(p);
+    const cellW = 7, cellH = 9;
+    const gap = 36;
+    const eyePxW = EYE_W * cellW;
+    const totalW = eyePxW * 2 + gap;
+    const startX = Math.floor((W - totalW) / 2);
+    const startY = 14;
+
+    const palette = { B: borderColor, W: SCLERA_COLOR, P: pupilColor, S: SHINE_COLOR, L: borderColor };
+    for (const offsetX of [startX, startX + eyePxW + gap]) {
+      for (let y = 0; y < EYE_H; y++) {
+        for (let x = 0; x < EYE_W; x++) {
+          const ch = grid[y][x];
+          if (ch === " ") continue;
+          ctx.fillStyle = palette[ch] || borderColor;
+          ctx.fillRect(offsetX + x * cellW, startY + y * cellH, cellW - 1, cellH - 1);
+        }
+      }
+    }
+
+    // Mouth under the eyes
+    const mx = W / 2, my = 112;
+    ctx.strokeStyle = borderColor;
+    ctx.fillStyle = borderColor;
+    ctx.lineWidth = 4;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    if (state === "speaking") {
+      const pat = [12, 6, 9, 4, 13, 8, 5, 10];
+      const h = pat[tick % pat.length];
+      if (ctx.roundRect) ctx.roundRect(mx - 18, my - h / 2, 36, h, 5);
+      else ctx.rect(mx - 18, my - h / 2, 36, h);
+      ctx.fill();
+    } else if (state === "approval") {
+      ctx.arc(mx, my, 8, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (state === "thinking" || state === "sleep") {
+      ctx.moveTo(mx - 16, my);
+      ctx.lineTo(mx + 16, my);
+      ctx.stroke();
+    } else {
+      ctx.arc(mx, my - 6, 16, 0.2 * Math.PI, 0.8 * Math.PI);
+      ctx.stroke();
+    }
+    tick++;
+  }
+  setInterval(drawFace, 160);
+  drawFace();
+
+  // ---- Chat & state rendering ----
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  function renderChat(messages) {
+    if (!messages || !messages.length) {
+      els.chat.innerHTML = '<div class="chat-empty">(会話はここに表示されます)</div>';
+      return;
+    }
+    const nearBottom = (els.chat.scrollHeight - els.chat.scrollTop - els.chat.clientHeight) < 80;
+    els.chat.innerHTML = messages.map((m) => `
+      <div class="msg ${escapeHtml(m.role)}">
+        <div class="msg-head">
+          <span class="msg-speaker">${escapeHtml(m.speaker)}</span>
+          <span>${escapeHtml(m.ts || "")}</span>
+        </div>
+        <div class="msg-body">${escapeHtml(m.text)}</div>
+      </div>
+    `).join("");
+    if (nearBottom) {
+      els.chat.scrollTop = els.chat.scrollHeight;
+    }
+  }
+
+  function applyState(st) {
+    uiState = { ...uiState, ...st };
+    els.modeBadge.textContent = uiState.mode;
+    els.modeBadge.classList.toggle("sleep", uiState.mode === "SLEEP");
+    els.btnMode.textContent = uiState.mode === "SLEEP" ? "ACTIVEへ" : "SLEEP";
+    els.btnMode.classList.toggle("sleep-on", uiState.mode === "SLEEP");
+
+    if (uiState.work_dir_name) {
+      els.dirLabel.textContent = uiState.work_dir_name;
+    }
+
+    const nTasks = (uiState.running_tasks || []).length;
+    if (nTasks > 0) {
+      els.subBadge.style.display = "inline-block";
+      els.subBadge.textContent = `裏 ${nTasks}`;
+    } else {
+      els.subBadge.style.display = "none";
+    }
+
+    const perm = uiState.pending_permission;
+    if (perm) {
+      els.approvalBar.classList.add("visible");
+      els.approvalTitle.textContent = `承認待ち: ${perm.tool_name || "ツール実行"}`;
+      const parts = [];
+      if (perm.task_goal) parts.push(`目的: ${perm.task_goal}`);
+      if (perm.summary) parts.push(perm.summary);
+      els.approvalDesc.textContent = parts.join(" / ");
+    } else {
+      els.approvalBar.classList.remove("visible");
+    }
+
+    els.btnMute.textContent = uiState.muted ? "ミュート中" : "マイク ON";
+    els.btnMute.classList.toggle("active", Boolean(uiState.muted));
+    if (typeof st.live_stt === "string") {
+      els.liveStt.textContent = st.live_stt;
+    }
+    updateConnIndicator();
+  }
+
+  // ---- WebSocket control channel ----
+  let ws = null;
+  let wsConnected = false;
+  let wsRetryMs = 1000;
+
+  function wsSend(obj) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(obj));
+    }
+  }
+
+  function connectWs() {
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const q = TOKEN ? `?token=${encodeURIComponent(TOKEN)}` : "";
+    ws = new WebSocket(`${proto}//${window.location.host}/ws${q}`);
+    ws.onopen = () => {
+      wsConnected = true;
+      wsRetryMs = 1000;
+      updateConnIndicator();
+    };
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "init") {
+          if (msg.state) applyState(msg.state);
+          if (msg.messages) renderChat(msg.messages);
+        } else if (msg.type === "state") {
+          applyState(msg);
+        } else if (msg.type === "chat_sync") {
+          renderChat(msg.messages);
+        } else if (msg.type === "live_stt") {
+          els.liveStt.textContent = msg.text || "";
+        }
+      } catch (_) {}
+    };
+    ws.onclose = () => {
+      wsConnected = false;
+      updateConnIndicator();
+      setTimeout(connectWs, wsRetryMs);
+      wsRetryMs = Math.min(8000, wsRetryMs * 1.5);
+    };
+  }
+  setInterval(() => { if (wsConnected) wsSend({ type: "ping" }); }, 15000);
+
+  // ---- WebRTC full-duplex audio (speakerphone + hardware AEC) ----
+  let pc = null;
+  let localStream = null;
+  let wantCall = false;
+  let callState = "idle"; // idle | connecting | connected | reconnecting
+  let wakeLock = null;
+  let reconnectTimer = null;
+
+  async function requestWakeLock() {
+    if (!("wakeLock" in navigator) || !wantCall) return;
+    try {
+      wakeLock = await navigator.wakeLock.request("screen");
+    } catch (_) {}
+  }
+
+  async function releaseWakeLock() {
+    if (wakeLock) {
+      try { await wakeLock.release(); } catch (_) {}
+      wakeLock = null;
+    }
+  }
+
+  function updateConnIndicator() {
+    els.connDot.className = "dot";
+    if (callState === "connected") {
+      els.connDot.classList.add("ok");
+      els.connText.textContent = uiState.soniox_connected ? "通話中 (音声認識 ON)" : "通話中 (STT準備中…)";
+      els.connectOverlay.classList.add("hidden");
+      els.btnCall.textContent = "切断";
+      els.btnCall.classList.add("connected");
+    } else if (callState === "connecting" || callState === "reconnecting") {
+      els.connDot.classList.add("warn");
+      els.connText.textContent = callState === "reconnecting" ? "音声を再接続中…" : "音声を接続中…";
+      els.btnCall.textContent = "接続中";
+      els.btnCall.classList.remove("connected");
+    } else if (wsConnected) {
+      els.connDot.classList.add("warn");
+      els.connText.textContent = "画面接続済み（音声未接続）";
+      els.connectOverlay.classList.remove("hidden");
+      els.btnCall.textContent = "接続";
+      els.btnCall.classList.remove("connected");
+    } else {
+      els.connDot.classList.add("err");
+      els.connText.textContent = "サーバーへ再接続中…";
+      els.btnCall.textContent = "接続";
+      els.btnCall.classList.remove("connected");
+    }
+  }
+
+  function cleanupCall(keepStream) {
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (pc) {
+      try { pc.onconnectionstatechange = null; pc.ontrack = null; pc.close(); } catch (_) {}
+      pc = null;
+    }
+    if (!keepStream && localStream) {
+      localStream.getTracks().forEach((t) => t.stop());
+      localStream = null;
+    }
+    els.remoteAudio.srcObject = null;
+  }
+
+  async function startCall() {
+    wantCall = true;
+    callState = "connecting";
+    els.connectHint.textContent = "マイク権限を確認して接続中…";
+    updateConnIndicator();
+
+    // Unlock audio playback on iOS Safari within the user gesture.
+    try {
+      els.remoteAudio.muted = false;
+      els.remoteAudio.play().catch(() => {});
+    } catch (_) {}
+
+    try {
+      if (!localStream || localStream.getAudioTracks().every((t) => t.readyState !== "live")) {
+        localStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1,
+          },
+          video: false,
+        });
+      }
+      localStream.getAudioTracks().forEach((t) => { t.enabled = !uiState.muted; });
+    } catch (err) {
+      wantCall = false;
+      callState = "idle";
+      els.connectHint.textContent = `マイク取得失敗: ${err.message || err}`;
+      updateConnIndicator();
+      return;
+    }
+
+    cleanupCall(true);
+    // Tailscale provides direct end-to-end connectivity; no external STUN needed.
+    pc = new RTCPeerConnection({ iceServers: [] });
+    localStream.getAudioTracks().forEach((track) => pc.addTrack(track, localStream));
+
+    pc.ontrack = (ev) => {
+      if (ev.streams && ev.streams[0]) {
+        els.remoteAudio.srcObject = ev.streams[0];
+      } else {
+        const ms = new MediaStream([ev.track]);
+        els.remoteAudio.srcObject = ms;
+      }
+      els.remoteAudio.play().catch(() => {});
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (!pc) return;
+      const st = pc.connectionState;
+      if (st === "connected") {
+        callState = "connected";
+        requestWakeLock();
+        updateConnIndicator();
+      } else if (st === "failed" || st === "closed") {
+        if (wantCall) {
+          callState = "reconnecting";
+          updateConnIndicator();
+          reconnectTimer = setTimeout(() => { if (wantCall) startCall(); }, 1800);
+        } else {
+          callState = "idle";
+          updateConnIndicator();
+        }
+      }
+    };
+
+    try {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await new Promise((resolve) => {
+        if (!pc || pc.iceGatheringState === "complete") return resolve();
+        const done = () => {
+          if (!pc || pc.iceGatheringState === "complete") {
+            if (pc) pc.removeEventListener("icegatheringstatechange", done);
+            resolve();
+          }
+        };
+        pc.addEventListener("icegatheringstatechange", done);
+        setTimeout(resolve, 1500);
+      });
+
+      const headers = { "Content-Type": "application/json" };
+      if (TOKEN) headers["X-Phone-Token"] = TOKEN;
+      const resp = await fetch("/api/offer", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          sdp: pc.localDescription.sdp,
+          type: pc.localDescription.type,
+        }),
+      });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const answer = await resp.json();
+      await pc.setRemoteDescription(answer);
+      await requestWakeLock();
+    } catch (err) {
+      els.connectHint.textContent = `接続エラー: ${err.message || err}`;
+      if (wantCall) {
+        callState = "reconnecting";
+        updateConnIndicator();
+        reconnectTimer = setTimeout(() => { if (wantCall) startCall(); }, 2500);
+      } else {
+        callState = "idle";
+        updateConnIndicator();
+      }
+    }
+  }
+
+  function stopCall() {
+    wantCall = false;
+    callState = "idle";
+    cleanupCall(false);
+    releaseWakeLock();
+    wsSend({ type: "hangup" });
+    els.connectHint.textContent = "マイクとスピーカーを有効にして会話を開始します";
+    updateConnIndicator();
+  }
+
+  // ---- UI interactions ----
+  els.btnConnect.addEventListener("click", () => startCall());
+  els.btnCall.addEventListener("click", () => {
+    if (wantCall) stopCall();
+    else startCall();
+  });
+  els.btnMute.addEventListener("click", () => {
+    const next = !uiState.muted;
+    uiState.muted = next;
+    if (localStream) {
+      localStream.getAudioTracks().forEach((t) => { t.enabled = !next; });
+    }
+    wsSend({ type: "mute", muted: next });
+    applyState({ muted: next });
+  });
+  els.btnStop.addEventListener("click", () => wsSend({ type: "stop_tts" }));
+  els.btnMode.addEventListener("click", () => wsSend({ type: "toggle_mode" }));
+  els.btnAllow.addEventListener("click", () => wsSend({ type: "approve", allow: true }));
+  els.btnDeny.addEventListener("click", () => wsSend({ type: "approve", allow: false }));
+
+  els.textForm.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const text = els.textInput.value.trim();
+    if (!text) return;
+    els.textInput.value = "";
+    wsSend({ type: "text", text });
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && wantCall) {
+      requestWakeLock();
+      if (!pc || pc.connectionState === "failed" || pc.connectionState === "closed") {
+        startCall();
+      }
+    }
+  });
+
+  connectWs();
+})();
+</script>
+</body>
+</html>

@@ -1,4 +1,4 @@
-"""Utterance processing pipeline: Jev/direct routing, Claude/ACP turns, and DB logging."""
+"""Utterance processing pipeline: echo guard, approvals, main-agent turns, and DB logging."""
 
 from __future__ import annotations
 
@@ -6,9 +6,7 @@ import asyncio
 import time
 from typing import Any
 
-from ..agents.decision import ActionKind, decide_action
 from ..agents.instructions import collect_agent_call_names
-from ..agents.jev import JevScores
 from ..agents.permissions import parse_voice_approval
 from ..reading import to_hiragana_reading
 from .barge_in import BargeInMixin
@@ -32,7 +30,7 @@ class TurnHandlerMixin:
 
     async def _run_utterance_task(
         self,
-        item: tuple[str, str, bool, ActionKind | None, JevScores | None],
+        item: tuple[str, str, bool, str | None],
         started_at: float,
         enq_ts: float | None,
         parallel: bool,
@@ -59,7 +57,7 @@ class TurnHandlerMixin:
         while not self._stopped:
             item = await self._utterance_queue.get()
             started_at = time.monotonic()
-            _, _, is_manual, forced_action, _ = item
+            _, _, is_manual, forced_action = item
             enq_ts = (
                 self._stt_enqueue_times.popleft()
                 if (not is_manual and forced_action is None and self._stt_enqueue_times)
@@ -80,13 +78,12 @@ class TurnHandlerMixin:
         spk: str,
         raw_seg: str,
         is_manual: bool,
-        forced_action: ActionKind | None,
-        forced_scores: JevScores | None,
+        forced_action: str | None,
         *,
         queue_wait_ms: float | None = None,
         started_at: float | None = None,
     ) -> None:
-        """Handle one queued utterance (echo guard, approvals, Jev/Direct decision, reply)."""
+        """Handle one queued utterance (echo guard, approvals, direct agent decision, reply)."""
         if self.mode != "ACTIVE" and not is_manual:
             return
 
@@ -142,7 +139,9 @@ class TurnHandlerMixin:
             # Only cancel the WAIT_MORE timer if the SAME speaker continued talking
             if self._wait_more_speaker == spk:
                 self._cancel_wait_more_timer()
-        self._last_user_utterance_ts = time.monotonic()
+        bg_spks: set[str] = getattr(self, "_background_speakers", set())
+        if is_manual or spk not in bg_spks or self._has_callout_hint(raw_seg):
+            self._last_user_utterance_ts = time.monotonic()
 
         # Fast-path voice approval while a dangerous background tool call is waiting
         if is_manual and forced_action is None:
@@ -180,185 +179,71 @@ class TurnHandlerMixin:
             if await self._handle_report_offer_reply(spk, raw_seg, faces, is_manual=is_manual):
                 return
 
-        if not self.use_jev:
-            await self._handle_direct_utterance(
-                spk=spk,
-                raw_seg=raw_seg,
-                is_manual=is_manual,
-                forced_action=forced_action,
-                faces=faces,
-                ai_speaking=ai_speaking,
-                now_ts=now_ts,
-                partials=partials,
-                echo_checked=echo_checked,
-                echo_reason=echo_reason,
-                echo_similarity=echo_similarity,
-                queue_wait_ms=queue_wait_ms,
-                started_at=turn_started,
-            )
+        await self._handle_direct_utterance(
+            spk=spk,
+            raw_seg=raw_seg,
+            is_manual=is_manual,
+            forced_action=forced_action,
+            faces=faces,
+            ai_speaking=ai_speaking,
+            now_ts=now_ts,
+            partials=partials,
+            echo_checked=echo_checked,
+            echo_reason=echo_reason,
+            echo_similarity=echo_similarity,
+            queue_wait_ms=queue_wait_ms,
+            started_at=turn_started,
+        )
+
+    def _has_callout_hint(self, raw: str, kana: str | None = None) -> bool:
+        """True if text contains the agent's configured name/aliases or a direct callout phrase."""
+        if not raw:
+            return False
+        kana_txt = kana if kana is not None else to_hiragana_reading(raw)
+        generic_callouts = (
+            "もしもし",
+            "聞こえ", "きこえ", "聞いて", "きいて", "ねえ", "ねぇ",
+            "どう思", "どうおもう", "教えて", "おしえて", "ちょっとまっ",
+            "おはよう", "こんにちは", "こんばんは", "起きてる", "起きてます",
+        )
+        dynamic_names: list[str] = []
+        for name in collect_agent_call_names(self.settings):
+            dynamic_names.append(name)
+            kana_name = to_hiragana_reading(name)
+            if kana_name and kana_name != name:
+                dynamic_names.append(kana_name)
+        return any(h in raw or h in kana_txt for h in (*dynamic_names, *generic_callouts))
+
+    def _record_speaker_silent(self, speakers: set[str]) -> None:
+        """Track consecutive listen-through turns for speakers who never engaged with the AI."""
+        threshold = int(getattr(self.settings, "background_speaker_silent_streak", 2))
+        if threshold <= 0:
             return
-
-        if forced_action is None:
-            # Keep other speakers' WAIT_MORE buffers intact while a neighbor speaks in background
-            prev = self._pending_by_speaker.pop(spk, None)
-            if prev is not None and (now_ts - prev[2]) <= 8.0 and prev[1] < 2:
-                merged_raw = f"{prev[0]} {raw_seg}".strip()
-                next_merge_count = prev[1] + 1
-            else:
-                merged_raw = raw_seg.strip()
-                next_merge_count = 0
-        else:
-            merged_raw = raw_seg.strip()
-            next_merge_count = 2
-
-        kana = to_hiragana_reading(merged_raw)
-
-        # Evaluate with Jev (or auto-commit if WAIT_MORE timer already fired)
-        scores: JevScores | None = forced_scores
-        action: ActionKind
-        jev_ms = 0.0
-
-        if forced_action is not None:
-            action = forced_action
-        elif is_manual and not self.settings.ai_gateway_api_key:
-            action = "RESPOND"
-        elif not self.settings.ai_gateway_api_key:
-            self._log(f"[STT {spk}] {merged_raw} (AI_GATEWAY_API_KEY 未設定のため Jev スキップ)")
-            return
-        else:
-            now_eval = time.monotonic()
-            if self.tts.is_speaking:
-                sec_since_ai: float | None = 0.0
-            else:
-                last_ai_ts = max(self._last_ai_reply_ts, self.tts.last_ended_at)
-                sec_since_ai = (
-                    round(max(0.0, now_eval - last_ai_ts), 1)
-                    if last_ai_ts > 0
-                    else None
+        active_spks: set[str] = getattr(self, "_active_dialogue_speakers", set())
+        bg_spks: set[str] = getattr(self, "_background_speakers", set())
+        streaks: dict[str, int] = getattr(self, "_speaker_silent_streak", {})
+        for spk in speakers:
+            if not spk or spk == "MANUAL" or spk in active_spks:
+                continue
+            count = streaks.get(spk, 0) + 1
+            streaks[spk] = count
+            if count >= threshold and spk not in bg_spks:
+                bg_spks.add(spk)
+                self._log(
+                    f"[BG SPEAKER] 話者 {spk} を背景/ラジオ話者としてマーク (連続聞き流し {count}回)"
                 )
-            ai_hist = [
-                {
-                    "role": item["role"],
-                    "speaker_label": item["speaker_label"],
-                    "text": item["text"],
-                    "sec_ago": max(0, int(now_eval - item["ts"])),
-                }
-                for item in self._ai_dialogue_history
-            ]
-            bg_log = [
-                {
-                    "speaker_label": item["speaker_label"],
-                    "text": item["text"],
-                    "sec_ago": max(0, int(now_eval - item["ts"])),
-                }
-                for item in self._ambient_background_log
-            ]
-            facts: dict[str, Any] = {
-                "context": {
-                    "agent_name": self.settings.agent_name,
-                    "agent_aliases": collect_agent_call_names(self.settings),
-                    "location": "unknown",
-                    "seconds_since_last_ai_reply": sec_since_ai,
-                },
-                "faces": faces,
-                "audio": {
-                    "speaker_label": spk,
-                    "speaker_label_scope": "ephemeral_session_only",
-                },
-                "ai_dialogue_history": ai_hist,
-                "ambient_background_log": bg_log,
-                "current_utterance": {"raw": merged_raw, "kana": kana},
-            }
-            self.jev_busy = True
-            t0 = time.perf_counter()
-            try:
-                scores = await self.jev.evaluate(facts, ai_speaking=ai_speaking)
-                jev_ms = (time.perf_counter() - t0) * 1000
-            except Exception as exc:
-                self._log(f"[JEV ERR] {exc}")
-                self.tts.unduck()
-                return
-            finally:
-                self.jev_busy = False
 
-            # Handle barge-in intent while AI is speaking
-            if ai_speaking and scores.is_barge_in_intent is not None:
-                if scores.is_barge_in_intent >= self.settings.barge_in_threshold:
-                    self._log(
-                        f"[BARGE-IN] 割り込み検知 (barge={scores.is_barge_in_intent:.2f}) -> TTS停止"
-                    )
-                    await self.barge_in_stop()
-                else:
-                    self._log(
-                        f"[BACKCHANNEL] 相槌と判定 (barge={scores.is_barge_in_intent:.2f}) -> 音量復帰"
-                    )
-                    self.tts.unduck()
-
-            action = decide_action(
-                scores,
-                self.settings,
-                address_threshold=self.address_threshold,
-                proactive_threshold=self.proactive_threshold,
-                force_complete=is_manual or (next_merge_count >= 2),
-            )
-
-        self._log_utterance_summary(spk, merged_raw, kana, faces, action, scores, jev_ms)
-
-        if action == "WAIT_MORE":
-            target_action: ActionKind = (
-                "RESPOND"
-                if scores is not None and scores.is_addressed >= self.address_threshold
-                else "PROACTIVE"
-            )
-            self._pending_by_speaker[spk] = (
-                merged_raw,
-                next_merge_count,
-                now_ts,
-                target_action,
-                scores,
-            )
-            self._schedule_wait_more_flush(spk, now_ts, delay_sec=2.0)
-            return
-
-        if action == "IGNORED":
-            return
-
-        self._last_activity_ts = time.monotonic()
-        if action == "RESPOND":
-            self._ai_dialogue_history.append(
-                {"role": "user", "speaker_label": spk, "text": merged_raw, "ts": self._last_activity_ts}
-            )
-        else:
-            self._ambient_background_log.append(
-                {"speaker_label": spk, "text": merged_raw, "ts": self._last_activity_ts}
-            )
-
-        # Persist to MySQL (best-effort)
-        if scores is not None and self.mysql.connected:
-            try:
-                await self.mysql.log_utterance(
-                    session_id=self.session_id,
-                    raw_text=merged_raw,
-                    reading_kana=kana,
-                    speaker_label=spk,
-                    faces_snapshot=faces,
-                    location="unknown",
-                    snr_db=None,
-                    jev_decision=action,
-                    scores=scores,
-                    proactive_triggered=(action == "PROACTIVE"),
-                )
-            except Exception as exc:
-                self._log(f"[MYSQL WARN] 保存失敗: {exc}")
-
-        if action == "RESPOND":
-            # Drop any stale unplayed/in-flight TTS and older WAIT_MORE buffers
-            self._cancel_wait_more_timer()
-            self._pending_by_speaker.clear()
-            self.tts.stop()
-            await self._handle_claude_turn(spk, merged_raw, kana, faces, silent_mode=False)
-        elif action == "PROACTIVE":
-            await self._handle_claude_turn(spk, merged_raw, kana, faces, silent_mode=True)
+    def _record_speaker_engaged(self, speakers: set[str]) -> None:
+        """Mark speakers as active human dialogue participants (clears any background flag)."""
+        active_spks: set[str] = getattr(self, "_active_dialogue_speakers", set())
+        bg_spks: set[str] = getattr(self, "_background_speakers", set())
+        streaks: dict[str, int] = getattr(self, "_speaker_silent_streak", {})
+        for spk in speakers:
+            if not spk:
+                continue
+            streaks.pop(spk, None)
+            bg_spks.discard(spk)
+            active_spks.add(spk)
 
     def _sec_since_last_ai(self, now: float) -> float | None:
         if self.tts.is_speaking:
@@ -372,7 +257,7 @@ class TurnHandlerMixin:
         spk: str,
         raw_seg: str,
         is_manual: bool,
-        forced_action: ActionKind | None,
+        forced_action: str | None,
         faces: list[dict[str, Any]],
         ai_speaking: bool,
         now_ts: float,
@@ -383,15 +268,15 @@ class TurnHandlerMixin:
         queue_wait_ms: float | None = None,
         started_at: float | None = None,
     ) -> None:
-        """Direct Claude (Sonnet) decision mode: skip Jev and let Claude decide speak/silent/wait."""
+        """Let the main agent directly decide speak/silent/wait/stop_tts."""
         turn_started = started_at if started_at is not None else now_ts
         batch: list[tuple[str, str]] = [(spk, raw_seg.strip())]
 
-        # Coalesce any extra utterances already queued while Claude was busy (skip echoes)
+        # Coalesce any extra utterances already queued while the main agent was busy (skip echoes)
         if forced_action is None:
             while not self._utterance_queue.empty():
                 try:
-                    n_spk, n_raw, n_manual, n_forced, _ = self._utterance_queue.get_nowait()
+                    n_spk, n_raw, n_manual, n_forced = self._utterance_queue.get_nowait()
                     if not n_manual and n_forced is None and self._stt_enqueue_times:
                         self._stt_enqueue_times.popleft()
                 except asyncio.QueueEmpty:
@@ -433,6 +318,68 @@ class TurnHandlerMixin:
         if not merged_lines:
             return
 
+        # Filter out known background/radio speakers unless they utter a callout keyword
+        # (safety valve: calling the agent's name immediately clears background status).
+        bg_spks: set[str] = getattr(self, "_background_speakers", set())
+        streaks: dict[str, int] = getattr(self, "_speaker_silent_streak", {})
+        if (
+            not is_manual
+            and forced_action is None
+            and self.active_permission is None
+            and self._pending_subagent_confirm is None
+            and bg_spks
+        ):
+            filtered_lines: list[tuple[str, str]] = []
+            dropped_bg: list[tuple[str, str]] = []
+            for u_spk, u_txt in merged_lines:
+                if u_spk in bg_spks:
+                    if self._has_callout_hint(u_txt):
+                        bg_spks.discard(u_spk)
+                        streaks.pop(u_spk, None)
+                        self._log(f"[BG SPEAKER] 呼びかけ検知により話者 {u_spk} の背景マークを解除")
+                        filtered_lines.append((u_spk, u_txt))
+                    else:
+                        dropped_bg.append((u_spk, u_txt))
+                else:
+                    filtered_lines.append((u_spk, u_txt))
+            for d_spk, d_txt in dropped_bg:
+                self._ambient_background_log.append(
+                    {"speaker_label": d_spk, "text": d_txt, "ts": now_ts}
+                )
+            if dropped_bg and not filtered_lines:
+                ts_bg = time.strftime("%H:%M:%S")
+                bg_raw = " / ".join(txt for _, txt in dropped_bg)
+                bg_spk = dropped_bg[-1][0]
+                self._log(f"[{ts_bg}] 📻 背景話者スキップ | [{bg_spk}] {bg_raw}")
+                self._emit_chat("system", "判定", f"📻 背景話者スルー: [{bg_spk}] {bg_raw}")
+                self._emit_turn_trace(
+                    speaker=bg_spk,
+                    raw_text=bg_raw,
+                    kana_text=to_hiragana_reading(bg_raw),
+                    is_manual=is_manual,
+                    ai_speaking=ai_speaking,
+                    sec_since_ai=self._sec_since_last_ai(now_ts),
+                    faces=faces,
+                    route="bg_speaker",
+                    outcome="BG_SPEAKER_SKIP",
+                    reason="background_speaker_without_callout",
+                    partials=partials,
+                    echo_checked=echo_checked,
+                    echo_reason=echo_reason,
+                    echo_similarity=echo_similarity,
+                    has_callout=False,
+                    engaged_recently=False,
+                    queue_wait_ms=queue_wait_ms,
+                    total_ms=(time.monotonic() - turn_started) * 1000.0,
+                )
+                return
+            if dropped_bg:
+                self._log(
+                    f"  📻 [BG FILTER] 背景話者 {len(dropped_bg)} 件を分離し、人間の発話のみ処理"
+                )
+                merged_lines = filtered_lines
+                primary_spk = merged_lines[-1][0]
+
         combined_raw = " / ".join(txt for _, txt in merged_lines)
         combined_kana = to_hiragana_reading(combined_raw)
         sec_since_ai = self._sec_since_last_ai(now_ts)
@@ -440,24 +387,9 @@ class TurnHandlerMixin:
         ts = time.strftime("%H:%M:%S")
 
         # Zero-cost local pre-filter: if visible faces exist, nobody on camera is speaking (LR-ASD),
-        # not right after AI spoke, and no wake/callout keywords -> skip Claude (saves quota on TV).
-        # NOTE: looking_at_cam/mouth_moving are unreliable when the owner talks while facing away,
-        # so a clearly directed utterance or a recent exchange with this speaker always goes to Claude.
-        generic_callouts = (
-            "もしもし",
-            "聞こえ", "きこえ", "聞いて", "きいて", "ねえ", "ねぇ",
-            "どう思", "どうおもう", "教えて", "おしえて", "ちょっとまっ",
-            "おはよう", "こんにちは", "こんばんは", "起きてる", "起きてます",
-        )
-        dynamic_names: list[str] = []
-        for name in collect_agent_call_names(self.settings):
-            dynamic_names.append(name)
-            kana_name = to_hiragana_reading(name)
-            if kana_name and kana_name != name:
-                dynamic_names.append(kana_name)
-        callout_hints = (*dynamic_names, *generic_callouts)
-        has_callout = any(h in combined_raw or h in combined_kana for h in callout_hints)
-        # 口元は参考情報。必須にしない（2026-12-08）
+        # not right after AI spoke, and no wake/callout keywords -> skip LLM (saves quota on TV).
+        # Camera is auxiliary only: when no face is visible (off-camera speech), never skip here.
+        has_callout = self._has_callout_hint(combined_raw, combined_kana)
         anyone_mouth_moving = any(bool(f.get("mouth_moving")) for f in faces)
         engaged_recently = any(
             e.get("role") == "user"
@@ -471,6 +403,7 @@ class TurnHandlerMixin:
             and self.active_permission is None
             and self._pending_subagent_confirm is None
             and faces
+            and not anyone_mouth_moving
             and not has_callout
             and not engaged_recently
             and (sec_since_ai is None or sec_since_ai > 12.0)
@@ -478,11 +411,8 @@ class TurnHandlerMixin:
             self._ambient_background_log.append(
                 {"speaker_label": primary_spk, "text": combined_raw, "ts": now_ts}
             )
+            self._record_speaker_silent({u_spk for u_spk, _ in merged_lines})
             self._log(f"[{ts}] 📺 カメラ無発話スキップ (Direct) | [{primary_spk}] {combined_raw} (faces={face_names})")
-            # スキップしても文脈として履歴に残す（2026-12-08）
-            self._ai_dialogue_history.append(
-                {"role": "user", "speaker_label": primary_spk, "text": combined_raw, "ts": now_ts}
-            )
             self._emit_chat("system", "判定", f"📺 カメラ無発話スルー: {combined_raw}")
             self._emit_turn_trace(
                 speaker=primary_spk,
@@ -506,7 +436,6 @@ class TurnHandlerMixin:
             )
             if self.mysql.connected:
                 try:
-                    dummy = JevScores(0.0, 1.0, None, 0.2, 0.0, {}, 0.2, 0.8, "noise_or_tv")
                     await self.mysql.log_utterance(
                         session_id=self.session_id,
                         raw_text=combined_raw,
@@ -515,8 +444,10 @@ class TurnHandlerMixin:
                         faces_snapshot=faces,
                         location="unknown",
                         snr_db=None,
-                        jev_decision="LOCAL_NO_MOUTH",
-                        scores=dummy,
+                        decision="LOCAL_NO_MOUTH",
+                        is_addressed=0.0,
+                        is_meaningful_log=0.2,
+                        needs_proactive_action=0.0,
                         proactive_triggered=False,
                     )
                 except Exception:
@@ -645,7 +576,7 @@ class TurnHandlerMixin:
                 # The owner may still be mid-utterance (endpoint on a short pause): hold the
                 # first segment until they have been quiet for a moment.
                 if not ai_speaking and not is_manual and forced_action is None:
-                    await self._wait_for_owner_quiet()
+                    await self._wait_for_owner_quiet(speaker=primary_spk)
                 if filler_task is not None and not filler_task.done():
                     filler_task.cancel()
                 self._cancel_wait_more_timer()
@@ -757,7 +688,6 @@ class TurnHandlerMixin:
                 next_merge_count,
                 now_ts,
                 "RESPOND",
-                None,
             )
             self._schedule_wait_more_flush(primary_spk, now_ts, delay_sec=2.0)
             self._log(f"[{ts}] ⏳ 続き待ち (Direct {claude_ms:.0f}ms) | [{primary_spk}] {combined_raw} (faces={face_names})")
@@ -788,6 +718,7 @@ class TurnHandlerMixin:
         elif effective_spoken:
             self._last_activity_ts = time.monotonic()
             self._last_ai_reply_ts = self._last_activity_ts
+            self._record_speaker_engaged({u_spk for u_spk, _ in merged_lines})
             self._ai_dialogue_history.append(
                 {"role": "user", "speaker_label": primary_spk, "text": combined_raw, "ts": self._last_activity_ts}
             )
@@ -818,6 +749,8 @@ class TurnHandlerMixin:
                     {"speaker_label": primary_spk, "text": combined_raw, "ts": now_ts}
                 )
                 self._last_ambient_sent_to_claude_ts = max(self._last_ambient_sent_to_claude_ts, now_ts)
+                if res.is_silent and not res.dispatched_tasks and not has_callout:
+                    self._record_speaker_silent({u_spk for u_spk, _ in merged_lines})
                 self._log(f"[{ts}] 🤫 聞き流し (Direct {claude_ms:.0f}ms) | [{primary_spk}] {combined_raw} (faces={face_names})")
                 self._emit_chat("system", "判定", f"🤫 聞き流し: {combined_raw}")
                 decision_label = "DIRECT_PROACTIVE" if res.dispatched_tasks else "DIRECT_SILENT"
@@ -879,17 +812,6 @@ class TurnHandlerMixin:
         if self.mysql.connected:
             try:
                 is_resp = decision_label == "DIRECT_RESPOND"
-                dummy = JevScores(
-                    is_addressed=1.0 if is_resp else 0.0,
-                    is_turn_complete=1.0,
-                    is_barge_in_intent=None,
-                    is_meaningful_log=1.0,
-                    needs_proactive_action=1.0 if (not is_resp and res.dispatched_tasks) else 0.0,
-                    raw={},
-                    is_other_or_self=0.0 if is_resp else 1.0,
-                    is_noise_or_tv=0.0,
-                    target_choice="to_ai" if is_resp else "to_other_or_self",
-                )
                 await self.mysql.log_utterance(
                     session_id=self.session_id,
                     raw_text=combined_raw,
@@ -898,169 +820,11 @@ class TurnHandlerMixin:
                     faces_snapshot=faces,
                     location="unknown",
                     snr_db=None,
-                    jev_decision=decision_label,
-                    scores=dummy,
+                    decision=decision_label,
+                    is_addressed=1.0 if is_resp else 0.0,
+                    is_meaningful_log=1.0,
+                    needs_proactive_action=1.0 if (not is_resp and res.dispatched_tasks) else 0.0,
                     proactive_triggered=(decision_label == "DIRECT_PROACTIVE"),
                 )
             except Exception as exc:
                 self._log(f"[MYSQL WARN] 保存失敗: {exc}")
-
-    def _log_utterance_summary(
-        self,
-        spk: str,
-        raw: str,
-        kana: str,
-        faces: list[dict[str, Any]],
-        action: ActionKind,
-        scores: JevScores | None,
-        jev_ms: float,
-    ) -> None:
-        badges = {
-            "RESPOND": "🗣️ 返事する",
-            "WAIT_MORE": "⏳ 続き待ち",
-            "PROACTIVE": "🕵️ 黙って裏タスク",
-            "LOG_ONLY": "📝 記録のみ",
-            "IGNORED": "🚫 無視",
-        }
-        ts = time.strftime("%H:%M:%S")
-        if scores is not None:
-            score_txt = (
-                f"AI:{int(scores.is_addressed * 100)}% "
-                f"他:{int(scores.is_other_or_self * 100)}% "
-                f"雑音:{int(scores.is_noise_or_tv * 100)}% | "
-                f"終り:{int(scores.is_turn_complete * 100)}% "
-                f"裏:{int(scores.needs_proactive_action * 100)}% ({jev_ms:.0f}ms)"
-            )
-        else:
-            score_txt = "manual"
-        face_names = ", ".join(f["face_id"] for f in faces) if faces else "none"
-        self._log(f"[{ts}] {badges[action]} | {score_txt}")
-        self._log(f"  [{spk}] {raw}  (faces={face_names})")
-        if kana != raw:
-            self._log(f"  [読み] {kana}")
-
-    async def _handle_claude_turn(
-        self,
-        spk: str,
-        raw: str,
-        kana: str,
-        faces: list[dict[str, Any]],
-        *,
-        silent_mode: bool,
-    ) -> None:
-        now_turn = time.monotonic()
-        unseen_ambient = [
-            item
-            for item in self._ambient_background_log
-            if item["ts"] > self._last_ambient_sent_to_claude_ts
-            and (now_turn - item["ts"]) <= 180.0
-        ]
-        # Always retain up to the latest 3 items within 60s so a quick "もしもし" never hides
-        # the most recent ambient remark on the very next turn.
-        fresh_tail = [
-            item
-            for item in self._ambient_background_log
-            if (now_turn - item["ts"]) <= 60.0
-        ][-3:]
-        seen_ts: set[float] = set()
-        recent_ambient: list[dict[str, Any]] = []
-        for item in sorted([*fresh_tail, *unseen_ambient], key=lambda x: x["ts"]):
-            if item["ts"] not in seen_ts:
-                seen_ts.add(item["ts"])
-                recent_ambient.append(item)
-        recent_ambient = recent_ambient[-15:]
-        if recent_ambient:
-            self._last_ambient_sent_to_claude_ts = max(
-                self._last_ambient_sent_to_claude_ts,
-                recent_ambient[-1]["ts"],
-            )
-            ambient_lines = "\n".join(
-                f"  ({max(0, int(now_turn - it['ts']))}秒前) [{it['speaker_label']}] {it['text']}"
-                for it in recent_ambient
-            )
-            ambient_block = f"【直近の周囲の会話（黙って聞いていた内容）】\n{ambient_lines}\n"
-        else:
-            ambient_block = ""
-
-        running_line = self._task_status_lines()
-        header = "[PROACTIVE_SILENT]" if silent_mode else "[USER_UTTERANCE]"
-        interruption_note, interruption_snap = ("", None) if silent_mode else self._take_interruption_note()
-        prompt = (
-            f"{header}\n"
-            f"{ambient_block}"
-            f"{interruption_note}"
-            f"{self._permission_prompt_block()}"
-            f"{self._report_offer_prompt_block()}"
-            f"話者ラベル(セッション内一時): {spk}\n"
-            f"発言(raw): {raw}\n"
-            f"読み(kana): {kana}\n"
-            f"カメラ顔情報: {faces}\n"
-            f"裏タスクの状況（実行中・最近完了。同じ調査を再依頼しないこと）:\n{running_line}\n"
-        )
-
-        # Listen-through guard (Jev path): a pure backchannel must not be spoken back even when
-        # the model emits <speak>. Decided before generation because TTS streams live.
-        skip_tts = bool(
-            not silent_mode
-            and getattr(self.settings, "skip_backchannel_tts", True)
-            and self.active_permission is None
-            and self._reports.current is None
-            and self._pending_subagent_confirm is None
-            and BargeInMixin._is_backchannel_only(
-                self, "".join(ch for ch in raw if ch.isalnum()), kana
-            )
-        )
-        suppressed_speak: list[str] = []
-
-        async def _on_speak(seg: str) -> None:
-            if skip_tts:
-                suppressed_speak.append(seg)
-                self._log(f"  🔇 <speak 破棄> {seg}")
-                return
-            self.echo_guard.record_ai_speech(seg)
-            self._log(f"  🤖 <speak> {seg}")
-            self._emit_chat("ai", self.settings.agent_name, seg)
-            await self.tts.enqueue(seg)
-
-        try:
-            res = await self.claude_main.send(
-                prompt,
-                silent_mode=silent_mode,
-                on_speak=_on_speak,
-            )
-        except Exception as exc:
-            self._log(f"[AGENT ERR] {exc}")
-            self._emit_chat("system", "ERR", f"エージェントエラー: {str(exc)[:200]}")
-            self._restore_interruption(interruption_snap)
-            return
-
-        if res.cancelled:
-            self._log("  [CLAUDE] バージインにより生成をキャンセルしました")
-            self._restore_interruption(interruption_snap)
-            return
-
-        effective_spoken = [] if skip_tts else res.spoken_segments
-
-        if effective_spoken:
-            now_reply = time.monotonic()
-            self._last_ai_reply_ts = now_reply
-            self._ai_dialogue_history.append(
-                {
-                    "role": "ai",
-                    "speaker_label": "AI",
-                    "text": " ".join(effective_spoken),
-                    "ts": now_reply,
-                }
-            )
-
-        if res.approve_tool and self.active_permission is not None:
-            ok_auth, auth_reason = self._is_owner_voice_authorized(faces, is_manual=(spk == "MANUAL"))
-            if ok_auth:
-                await self.resolve_permission(True, source="claude_jev", speak_ack=not bool(effective_spoken))
-            else:
-                self._log(f"[PERM SKIP] Claude経由の承認を保留 ({auth_reason})")
-        elif res.deny_tool and self.active_permission is not None:
-            await self.resolve_permission(False, source="claude_jev", speak_ack=not bool(effective_spoken))
-
-        if res.aborted_tasks or res.dispatched_tasks:
-            self._spawn_subagent_actions(res.aborted_tasks, res.dispatched_tasks, proactive=silent_mode)

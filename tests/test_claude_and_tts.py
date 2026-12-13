@@ -6,7 +6,6 @@ from ambient_talk.agents.protocol import (
     _SILENT_RE,
     _STOP_TTS_RE,
     _WAIT_RE,
-    DIRECT_SYSTEM_PROMPT,
     MAIN_SYSTEM_PROMPT,
     ClaudeTurnResult,
     DispatchedSpec,
@@ -134,23 +133,20 @@ async def test_wait_more_timer_auto_commits_after_silence(tmp_path):
     import asyncio
     import time
 
-    from ambient_talk.agents.jev import JevScores
     from ambient_talk.runtime.orchestrator import AmbientOrchestrator
 
     settings = Settings(ai_gateway_api_key="", soniox_api_key="", claude_workspace_dir=str(tmp_path))
     orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False)
-    scores = JevScores(0.85, 0.25, None, 0.85, 0.1, {})
     ts = time.monotonic()
-    orch._pending_by_speaker["S1"] = ("教育とAIのセミナーです。", 1, ts, "RESPOND", scores)
+    orch._pending_by_speaker["S1"] = ("教育とAIのセミナーです。", 1, ts, "RESPOND")
     orch._schedule_wait_more_flush("S1", ts, delay_sec=0.05)
 
     item = await asyncio.wait_for(orch._utterance_queue.get(), timeout=1.0)
-    spk, text, is_manual, forced_action, forced_scores = item
+    spk, text, is_manual, forced_action = item
     assert spk == "S1"
     assert text == "教育とAIのセミナーです。"
     assert is_manual is False
     assert forced_action == "RESPOND"
-    assert forced_scores is scores
     assert "S1" not in orch._pending_by_speaker
 
 
@@ -182,12 +178,6 @@ async def test_tui_headless_boot_and_controls(tmp_path):
         await app.action_toggle_mode()
         assert app.orchestrator.mode == "ACTIVE"
 
-        before = app.orchestrator.address_threshold
-        app.action_raise_addr()
-        assert app.orchestrator.address_threshold == pytest.approx(before + 0.05)
-        app.action_lower_addr()
-        assert app.orchestrator.address_threshold == pytest.approx(before)
-
         a_before = app.orchestrator.asd_threshold
         app.action_raise_asd()
         assert app.orchestrator.asd_threshold == pytest.approx(a_before + 0.2)
@@ -204,19 +194,14 @@ def test_direct_control_tag_patterns():
     assert not _SILENT_RE.search("<speak>こんにちは</speak>")
 
 
-def test_orchestrator_jev_toggle_selects_system_prompt(tmp_path):
+def test_orchestrator_uses_unified_main_system_prompt(tmp_path):
     from ambient_talk.runtime.orchestrator import AmbientOrchestrator
 
-    settings = Settings(ai_gateway_api_key="", soniox_api_key="", use_jev=False, claude_workspace_dir=str(tmp_path))
-    orch_direct = AmbientOrchestrator(settings, use_camera=False, use_mic=False)
-    assert orch_direct.use_jev is False
-    assert orch_direct.claude_main.system_prompt == DIRECT_SYSTEM_PROMPT
-    assert orch_direct.get_status().use_jev is False
-
-    orch_jev = AmbientOrchestrator(settings, use_camera=False, use_mic=False, use_jev=True)
-    assert orch_jev.use_jev is True
-    assert orch_jev.claude_main.system_prompt == MAIN_SYSTEM_PROMPT
-    assert orch_jev.get_status().use_jev is True
+    settings = Settings(ai_gateway_api_key="", soniox_api_key="", claude_workspace_dir=str(tmp_path))
+    orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False)
+    assert orch.claude_main.system_prompt.startswith(MAIN_SYSTEM_PROMPT.rstrip())
+    assert "<silent/>" in orch.claude_main.system_prompt
+    assert "<speak>" in orch.claude_main.system_prompt
 
 
 @pytest.mark.asyncio
@@ -226,8 +211,8 @@ async def test_direct_mode_local_no_mouth_skips_claude_on_tv_noise(tmp_path):
 
     from ambient_talk.runtime.orchestrator import AmbientOrchestrator
 
-    settings = Settings(ai_gateway_api_key="", soniox_api_key="", use_jev=False, claude_workspace_dir=str(tmp_path))
-    orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False, use_jev=False)
+    settings = Settings(ai_gateway_api_key="", soniox_api_key="", claude_workspace_dir=str(tmp_path))
+    orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False)
     orch.claude_main.send = AsyncMock()  # type: ignore[method-assign]
 
     # Visible face with mouth_moving=False and no callout keywords -> skipped locally without calling Claude
@@ -253,8 +238,8 @@ async def test_direct_mode_silent_wait_and_stop_tts_actions(tmp_path):
 
     from ambient_talk.runtime.orchestrator import AmbientOrchestrator
 
-    settings = Settings(ai_gateway_api_key="", soniox_api_key="", use_jev=False, claude_workspace_dir=str(tmp_path))
-    orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False, use_jev=False)
+    settings = Settings(ai_gateway_api_key="", soniox_api_key="", claude_workspace_dir=str(tmp_path))
+    orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False)
     orch.tts.unduck = MagicMock()  # type: ignore[method-assign]
     orch.tts.stop = MagicMock()  # type: ignore[method-assign]
 
@@ -318,7 +303,7 @@ def test_tts_ducking_disabled_by_default_and_owner_only(tmp_path):
 
     settings = Settings(ai_gateway_api_key="", soniox_api_key="", claude_workspace_dir=str(tmp_path))
     assert settings.tts_ducking_enabled is False
-    orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False, use_jev=False)
+    orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False)
     # Default: ambient audio (no faces) or even owner speech never ducks.
     assert orch._should_duck_for_live_speech([]) is False
     assert orch._should_duck_for_live_speech(owner_talking) is False
@@ -326,7 +311,7 @@ def test_tts_ducking_disabled_by_default_and_owner_only(tmp_path):
     settings_on = Settings(
         ai_gateway_api_key="", soniox_api_key="", claude_workspace_dir=str(tmp_path), tts_ducking_enabled=True
     )
-    orch_on = AmbientOrchestrator(settings_on, use_camera=False, use_mic=False, use_jev=False)
+    orch_on = AmbientOrchestrator(settings_on, use_camera=False, use_mic=False)
     assert orch_on._should_duck_for_live_speech([]) is False  # radio / no camera
     assert orch_on._should_duck_for_live_speech(other_talking) is False
     assert orch_on._should_duck_for_live_speech(owner_silent) is False
@@ -341,7 +326,7 @@ def test_partial_barge_in_on_owner_mouth(tmp_path):
     other_talking = [{"face_id": "face_001", "is_owner_face": False, "mouth_moving": True}]
 
     settings = Settings(ai_gateway_api_key="", soniox_api_key="", claude_workspace_dir=str(tmp_path))
-    orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False, use_jev=False)
+    orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False)
     assert orch._should_barge_in_on_partial("ちょっと待って", owner_talking) is True
     assert orch._should_barge_in_on_partial("うん、", owner_talking) is False  # backchannel
     assert orch._should_barge_in_on_partial("なるほど。", owner_talking) is False
@@ -352,8 +337,28 @@ def test_partial_barge_in_on_owner_mouth(tmp_path):
     off = Settings(
         ai_gateway_api_key="", soniox_api_key="", claude_workspace_dir=str(tmp_path), barge_in_on_owner_mouth=False
     )
-    orch_off = AmbientOrchestrator(off, use_camera=False, use_mic=False, use_jev=False)
+    orch_off = AmbientOrchestrator(off, use_camera=False, use_mic=False)
     assert orch_off._should_barge_in_on_partial("ちょっと待って", owner_talking) is False
+
+
+@pytest.mark.asyncio
+async def test_maybe_play_filler_uses_jev_classifier(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from ambient_talk.runtime.orchestrator import AmbientOrchestrator
+
+    settings = Settings(ai_gateway_api_key="test-key", soniox_api_key="", claude_workspace_dir=str(tmp_path))
+    orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False)
+    orch.tts.available = True
+    orch.jev.classify_filler = AsyncMock(return_value="positive")  # type: ignore[method-assign]
+    orch.tts.enqueue_cached = AsyncMock(return_value="おおー、なるほど！")  # type: ignore[method-assign]
+
+    played: dict[str, bool] = {"value": False}
+    ok = await orch._maybe_play_filler("うまくいったよ！", lambda: False, directed=False, played=played)
+    assert ok is True
+    assert played["value"] is True
+    orch.jev.classify_filler.assert_awaited_once_with("うまくいったよ！")
+    orch.tts.enqueue_cached.assert_awaited_once_with("positive")
 
 
 def test_main_session_autocompact_env(monkeypatch):

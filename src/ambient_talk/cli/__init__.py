@@ -1,4 +1,4 @@
-"""CLI entrypoint for ambient-talk (run, check, stt-test, cam-test, asd-test, jev-test, tts-test)."""
+"""CLI entrypoint for ambient-talk (run, check, stt-test, cam-test, asd-test, tts-test)."""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ from ..tui.app import AmbientDebugApp
 from ..tui.face import AmbientFaceApp
 from .check import _check_all
 from .db_commands import _run_db_recent, _run_db_search
-from .diag_audio import _run_jev_test, _run_stt_test, _run_tts_test
+from .diag_audio import _run_stt_test, _run_tts_test
 from .diag_camera import _run_asd_test, _run_cam_test
 
 
@@ -108,11 +108,11 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--camera", type=int, default=None, help="Camera index (default: 0)")
     run_p.add_argument("--no-camera", action="store_true", help="Disable camera perception")
     run_p.add_argument("--no-mic", action="store_true", help="Disable live mic / Soniox input")
-    run_p.add_argument("--use-jev", action="store_true", help="Enable Jev pre-filter before Claude")
-    run_p.add_argument("--no-jev", action="store_true", help="Direct Claude decision mode (default)")
     run_p.add_argument("--session", type=str, default=None, help="Fixed Claude session UUID or display name to resume")
     run_p.add_argument("--new-session", action="store_true", help="Reset saved persistent Claude session and start a new one")
     run_p.add_argument("--face", action="store_true", help="Conversation face view (big animated eyes + chat transcript) instead of the debug TUI")
+    run_p.add_argument("--phone", action="store_true", help="Start Tailscale HTTPS + WebRTC phone bridge with QR code (uses phone mic/speaker + mobile Face UI)")
+    run_p.add_argument("--phone-port", type=int, default=None, metavar="PORT", help="Optional Tailscale Serve HTTPS port for --phone (default: auto free port starting at 8443)")
     run_p.add_argument("--workspace", type=str, default=None, help="State/memory home folder (default: ~/.ambient-talk)")
 
     check_p = sub.add_parser("check", help="Run environment and API connectivity checks")
@@ -138,14 +138,6 @@ def build_parser() -> argparse.ArgumentParser:
     asd_p.add_argument("--threshold", type=float, default=0.0, help="Speaking logit threshold (default: 0.0)")
     asd_p.add_argument("--hold", type=float, default=1.0, help="Hold SPEAKING seconds after speech ends (default: 1.0)")
     asd_p.add_argument("--no-preview", action="store_true", help="Disable OpenCV preview window")
-
-    jev_p = sub.add_parser("jev-test", help="Live Camera + Soniox diarization -> Jev decision test")
-    jev_p.add_argument("--device", type=int, default=None, help="Audio input device index")
-    jev_p.add_argument("--camera", type=int, default=None, help="Camera index (default: 0)")
-    jev_p.add_argument("--no-camera", action="store_true", help="Run without camera input")
-    jev_p.add_argument("--preview", action="store_true", help="Show OpenCV camera preview window")
-    jev_p.add_argument("--address-threshold", type=float, default=None, help="Override address_threshold (default: 0.65)")
-    jev_p.add_argument("--proactive-threshold", type=float, default=None, help="Override proactive_threshold (default: 0.70)")
 
     db_recent_p = sub.add_parser("db-recent", help="Fetch recent utterance logs from MySQL 8")
     db_recent_p.add_argument("--minutes", type=int, default=10, help="Lookback window in minutes (default: 10)")
@@ -272,13 +264,34 @@ def main(argv: list[str] | None = None) -> None:
         except (AgentSelectionError, WorkDirError, ProjectConfigError) as exc:
             print(f"エラー: {exc}", file=sys.stderr)
             raise SystemExit(2) from None
-        use_jev_override: bool | None = True if args.use_jev else (False if args.no_jev else None)
+        if getattr(args, "phone", False):
+            from ..phone import TailscaleError, run_phone_bridge
+
+            try:
+                asyncio.run(
+                    run_phone_bridge(
+                        settings,
+                        use_mic=not args.no_mic,
+                        workspace_dir=workspace_dir,
+                        work_dir=resolved_work_dir,
+                        response_style=response_style,
+                        project_config=project_cfg,
+                        claude_session_id=args.session,
+                        reset_session=args.new_session,
+                        phone_port=args.phone_port,
+                    )
+                )
+            except TailscaleError as exc:
+                print(f"エラー: {exc}", file=sys.stderr)
+                raise SystemExit(2) from None
+            except KeyboardInterrupt:
+                print("\n終了しました。")
+            return
         app_cls = AmbientFaceApp if args.face else AmbientDebugApp
         app = app_cls(
             settings,
             use_camera=not args.no_camera,
             use_mic=not args.no_mic,
-            use_jev=use_jev_override,
             workspace_dir=workspace_dir,
             work_dir=resolved_work_dir,
             response_style=response_style,
@@ -314,21 +327,6 @@ def main(argv: list[str] | None = None) -> None:
             hold_sec=args.hold,
             preview=not args.no_preview,
         )
-    elif args.command == "jev-test":
-        try:
-            asyncio.run(
-                _run_jev_test(
-                    settings,
-                    device=args.device,
-                    camera=settings.camera_index if args.camera is None else args.camera,
-                    use_camera=not args.no_camera,
-                    preview=args.preview,
-                    address_threshold=args.address_threshold,
-                    proactive_threshold=args.proactive_threshold,
-                )
-            )
-        except KeyboardInterrupt:
-            print("\n終了しました。")
     elif args.command == "db-recent":
         asyncio.run(_run_db_recent(settings, minutes=args.minutes, limit=args.limit))
     elif args.command == "db-search":

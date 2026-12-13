@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     ai_gateway_api_key: str = ""
     soniox_api_key: str = ""
 
-    # Jev (Vercel AI Gateway)
+    # Jev (Vercel AI Gateway — pre-reply filler/backchannel classifier)
     jev_endpoint: str = "https://ai-gateway.vercel.sh/v1/evaluate"
     jev_model: str = "typesafe-ai/jev"
 
@@ -102,12 +102,11 @@ class Settings(BaseSettings):
     stt_speak_max_wait_sec: float = 5.0
     # 発話の重い判定・応答処理（LLM/TTS）を並列タスクとして実行し、次の発話のキュー待ちを無くすか。
     stt_parallel_processing: bool = False
+    # 対話履歴のない話者がこの回数連続で聞き流し(<silent/>)になったら背景/ラジオ話者とみなし、
+    # 無音待ち・報告待ちを邪魔せず、呼びかけ語が無い限り LLM 呼び出しもスキップする。0 で無効。
+    background_speaker_silent_streak: int = 2
 
-    use_jev: bool = False  # False = Direct Sonnet decision (-0.65s, smarter); True = Jev pre-filter
     active_timeout_seconds: int = 600
-    address_threshold: float = 0.60
-    turn_complete_threshold: float = 0.60
-    barge_in_threshold: float = 0.60
     # Lower TTS volume while someone seems to talk over it. Off by default because ambient
     # sound (radio, speakers) picked up by STT used to duck the voice. When enabled, ducking
     # only happens if the owner's face is visible AND the camera sees the mouth moving.
@@ -145,8 +144,6 @@ class Settings(BaseSettings):
     tts_progress_tracking_enabled: bool = True
     # Interruption notes older than this are dropped instead of being attached.
     tts_interruption_note_max_age_sec: float = 180.0
-    meaningful_log_threshold: float = 0.40
-    proactive_threshold: float = 0.70
 
     # Claude Code models, dedicated workspace, persistent session & PC access
     claude_main_model: str = "sonnet"
@@ -174,9 +171,6 @@ class Settings(BaseSettings):
     # 裏エージェント（サブエージェント）を起動する前に、何を・なぜ・何を変えるかを一言で
     # 話してオーナーに意図確認する。False = 確認せず即起動（旧挙動）。
     subagent_confirm_before_start: bool = False
-    # オーナー自身のツール（ambient-talk）の設定・実装を書き換える「自己改変」タスクだけは、
-    # 起動前に必ず確認する。False = 自己改変でも確認しない。
-    subagent_confirm_on_self_modify: bool = False
     # True: 稼働中の ambient-talk 本体ファイル（src/ambient_talk/ 等）への直接編集時にツール承認を求める
     protect_self_source_edits: bool = False
     # 同様に、裏タスクを止める前にも確認する。False = 確認せず即停止（旧挙動）。
@@ -185,9 +179,13 @@ class Settings(BaseSettings):
     subagent_confirm_timeout_sec: float = 20.0
 
     # Speech arbitration (background-task reports / permission prompts vs. normal replies).
-    # Reports are first offered with a short "◯◯の件、終わったよ。いま話してもいい？" and only
-    # narrated after the owner agrees. False = skip the offer and narrate (still waits for silence).
+    # During an active conversation (within `report_direct_after_dialogue_sec` of the last turn),
+    # finished tasks are reported directly once the current exchange goes quiet. After a long
+    # silence, a short offer ("◯◯のけん、おわったよ。いま話してもいい？") is spoken first.
     report_offer_enabled: bool = True
+    # If the last user/AI turn was within this many seconds, report directly without offering.
+    # 0 = always ask before reporting when report_offer_enabled is True.
+    report_direct_after_dialogue_sec: float = 60.0
     # Required quiet time (no user speech / partials, no AI speech, no pending turn) before an offer.
     report_offer_silence_sec: float = 4.0
     # No answer within this many seconds -> treat as "later".

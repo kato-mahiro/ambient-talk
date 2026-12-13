@@ -14,7 +14,7 @@ from ambient_talk.agents.permissions import (
     classify_tool_permission,
     parse_voice_approval,
 )
-from ambient_talk.agents.workspace import ensure_claude_workspace
+from ambient_talk.agents.workspace import ensure_workspace_dir
 from ambient_talk.config import Settings
 from ambient_talk.runtime.orchestrator import AmbientOrchestrator
 
@@ -152,26 +152,20 @@ async def test_voice_permission_approval_flow_and_owner_guard(tmp_path: Path):
     assert orch.active_permission is None
 
 
-def test_workspace_bootstrap_creates_and_preserves_claude_md(tmp_path: Path):
+def test_workspace_bootstrap_creates_agent_agnostic_dir_without_claude_md(tmp_path: Path):
     ws = tmp_path / "agent_home"
-    created = ensure_claude_workspace(ws, obsidian_vault_dir=tmp_path / "vault")
+    created = ensure_workspace_dir(ws)
     assert created == ws.resolve()
-    claude_md = ws / "CLAUDE.md"
-    assert claude_md.exists()
-    content = claude_md.read_text(encoding="utf-8")
-    assert "ドロシー" in content
-    assert "db-recent" in content
-    assert str((tmp_path / "vault").resolve()) in content
+    assert created.is_dir()
+    # Must remain agent-agnostic: never generate Claude-specific CLAUDE.md
+    assert not (ws / "CLAUDE.md").exists()
 
-    # User edits must be preserved on subsequent startups
-    claude_md.write_text(content + "\n- カスタムルール: 関西弁禁止\n", encoding="utf-8")
-    ensure_claude_workspace(ws, obsidian_vault_dir=tmp_path / "vault")
-    assert "カスタムルール: 関西弁禁止" in claude_md.read_text(encoding="utf-8")
-
-    # Orchestrator wires workspace cwd into both main and sub-agent
-    settings = Settings(ai_gateway_api_key="", soniox_api_key="", claude_workspace_dir=str(ws))
+    # Orchestrator wires workspace cwd into both main and sub-agent and seeds response.md
+    settings = Settings(_env_file=None, ai_gateway_api_key="", soniox_api_key="", claude_workspace_dir=str(ws))
     orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False)
     assert orch.workspace_dir == ws.resolve()
+    assert not (ws / "CLAUDE.md").exists()
+    assert (ws / "response.md").is_file()
     assert orch.claude_main.cwd == ws.resolve()
     assert orch.opus_manager.cwd == ws.resolve()
     assert orch.claude_main.session_store_path == ws.resolve() / "session.json"
