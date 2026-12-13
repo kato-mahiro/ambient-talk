@@ -102,9 +102,6 @@ class Settings(BaseSettings):
     stt_speak_max_wait_sec: float = 5.0
     # 発話の重い判定・応答処理（LLM/TTS）を並列タスクとして実行し、次の発話のキュー待ちを無くすか。
     stt_parallel_processing: bool = False
-    # 対話履歴のない話者がこの回数連続で聞き流し(<silent/>)になったら背景/ラジオ話者とみなし、
-    # 無音待ち・報告待ちを邪魔せず、呼びかけ語が無い限り LLM 呼び出しもスキップする。0 で無効。
-    background_speaker_silent_streak: int = 2
 
     active_timeout_seconds: int = 600
     # Lower TTS volume while someone seems to talk over it. Off by default because ambient

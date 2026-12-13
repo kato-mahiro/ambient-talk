@@ -357,10 +357,11 @@ class AmbientOrchestrator(
         self._last_ai_reply_ts: float = 0.0
         self._last_partial_ts: float = 0.0
         # Per-speaker tracking within the current STT session (labels S1/S2/... are session-scoped).
+        # Pure factual metadata passed as reference context to the LLM (no hardcoded drop filter).
         self._last_partial_by_speaker: dict[str, float] = {}
-        self._background_speakers: set[str] = set()
-        self._speaker_silent_streak: dict[str, int] = {}
-        self._active_dialogue_speakers: set[str] = set()
+        self._speaker_stats: dict[str, dict[str, Any]] = {}
+        self._last_dialogue_speaker: str | None = None
+        self._last_dialogue_speaker_ts: float = 0.0
         self._partial_barge_task: asyncio.Task[None] | None = None
         # Endpoint debounce: Soniox <end> fires on short pauses, so keep endpoint text until the
         # speaker has actually stopped (no new partial for stt_endpoint_hold_sec).
@@ -429,9 +430,9 @@ class AmbientOrchestrator(
     def _reset_speaker_tracking(self) -> None:
         """Reset ephemeral STT speaker-label tracking when a new STT stream/session starts."""
         self._last_partial_by_speaker.clear()
-        self._background_speakers.clear()
-        self._speaker_silent_streak.clear()
-        self._active_dialogue_speakers.clear()
+        self._speaker_stats.clear()
+        self._last_dialogue_speaker = None
+        self._last_dialogue_speaker_ts = 0.0
 
     def _new_session_id(self) -> str:
         return f"sess_{time.strftime('%H%M%S')}_{uuid.uuid4().hex[:4]}"

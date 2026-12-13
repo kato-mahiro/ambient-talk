@@ -139,9 +139,7 @@ class TurnHandlerMixin:
             # Only cancel the WAIT_MORE timer if the SAME speaker continued talking
             if self._wait_more_speaker == spk:
                 self._cancel_wait_more_timer()
-        bg_spks: set[str] = getattr(self, "_background_speakers", set())
-        if is_manual or spk not in bg_spks or self._has_callout_hint(raw_seg):
-            self._last_user_utterance_ts = time.monotonic()
+        self._last_user_utterance_ts = time.monotonic()
 
         # Fast-path voice approval while a dangerous background tool call is waiting
         if is_manual and forced_action is None:
@@ -214,36 +212,46 @@ class TurnHandlerMixin:
                 dynamic_names.append(kana_name)
         return any(h in raw or h in kana_txt for h in (*dynamic_names, *generic_callouts))
 
-    def _record_speaker_silent(self, speakers: set[str]) -> None:
-        """Track consecutive listen-through turns for speakers who never engaged with the AI."""
-        threshold = int(getattr(self.settings, "background_speaker_silent_streak", 2))
-        if threshold <= 0:
-            return
-        active_spks: set[str] = getattr(self, "_active_dialogue_speakers", set())
-        bg_spks: set[str] = getattr(self, "_background_speakers", set())
-        streaks: dict[str, int] = getattr(self, "_speaker_silent_streak", {})
+    def _record_speaker_outcome(self, speakers: set[str], *, replied: bool, now_ts: float) -> None:
+        """Record factual per-speaker reply / listen-through counts for LLM reference context."""
+        stats: dict[str, dict[str, Any]] = getattr(self, "_speaker_stats", {})
         for spk in speakers:
-            if not spk or spk == "MANUAL" or spk in active_spks:
+            if not spk or spk == "MANUAL":
                 continue
-            count = streaks.get(spk, 0) + 1
-            streaks[spk] = count
-            if count >= threshold and spk not in bg_spks:
-                bg_spks.add(spk)
-                self._log(
-                    f"[BG SPEAKER] 話者 {spk} を背景/ラジオ話者としてマーク (連続聞き流し {count}回)"
-                )
+            entry = stats.setdefault(spk, {"replied": 0, "silent": 0, "last_replied_ts": 0.0, "last_seen_ts": 0.0})
+            entry["last_seen_ts"] = now_ts
+            if replied:
+                entry["replied"] += 1
+                entry["last_replied_ts"] = now_ts
+                self._last_dialogue_speaker = spk
+                self._last_dialogue_speaker_ts = now_ts
+            else:
+                entry["silent"] += 1
 
-    def _record_speaker_engaged(self, speakers: set[str]) -> None:
-        """Mark speakers as active human dialogue participants (clears any background flag)."""
-        active_spks: set[str] = getattr(self, "_active_dialogue_speakers", set())
-        bg_spks: set[str] = getattr(self, "_background_speakers", set())
-        streaks: dict[str, int] = getattr(self, "_speaker_silent_streak", {})
-        for spk in speakers:
-            if not spk:
-                continue
-            streaks.pop(spk, None)
-            bg_spks.discard(spk)
-            active_spks.add(spk)
+    def _format_speaker_context(self, current_speakers: list[str], now_ts: float) -> str:
+        """Build a concise factual summary of speaker IDs so the LLM can judge who is speaking."""
+        cur_unique = list(dict.fromkeys(s for s in current_speakers if s))
+        cur_str = ", ".join(cur_unique) if cur_unique else "?"
+        last_spk = getattr(self, "_last_dialogue_speaker", None)
+        last_ts = float(getattr(self, "_last_dialogue_speaker_ts", 0.0) or 0.0)
+        if last_spk:
+            ago = max(0, int(now_ts - last_ts))
+            if "MANUAL" in cur_unique:
+                relation = "手動入力"
+            elif last_spk in cur_unique:
+                relation = "今回と同じ話者"
+            else:
+                relation = "今回とは別話者"
+            last_part = f"{last_spk} ({ago}秒前・{relation})"
+        else:
+            last_part = "なし"
+
+        stats: dict[str, dict[str, Any]] = getattr(self, "_speaker_stats", {})
+        summary_parts: list[str] = []
+        for spk, entry in list(stats.items())[:6]:
+            summary_parts.append(f"{spk}(会話{entry.get('replied', 0)}回・聞き流し{entry.get('silent', 0)}回)")
+        stats_part = f" / セッション内実績: {', '.join(summary_parts)}" if summary_parts else ""
+        return f"話者情報(参照): 今回の話者=[{cur_str}] / 直近で会話していた話者={last_part}{stats_part}\n"
 
     def _sec_since_last_ai(self, now: float) -> float | None:
         if self.tts.is_speaking:
@@ -318,68 +326,6 @@ class TurnHandlerMixin:
         if not merged_lines:
             return
 
-        # Filter out known background/radio speakers unless they utter a callout keyword
-        # (safety valve: calling the agent's name immediately clears background status).
-        bg_spks: set[str] = getattr(self, "_background_speakers", set())
-        streaks: dict[str, int] = getattr(self, "_speaker_silent_streak", {})
-        if (
-            not is_manual
-            and forced_action is None
-            and self.active_permission is None
-            and self._pending_subagent_confirm is None
-            and bg_spks
-        ):
-            filtered_lines: list[tuple[str, str]] = []
-            dropped_bg: list[tuple[str, str]] = []
-            for u_spk, u_txt in merged_lines:
-                if u_spk in bg_spks:
-                    if self._has_callout_hint(u_txt):
-                        bg_spks.discard(u_spk)
-                        streaks.pop(u_spk, None)
-                        self._log(f"[BG SPEAKER] 呼びかけ検知により話者 {u_spk} の背景マークを解除")
-                        filtered_lines.append((u_spk, u_txt))
-                    else:
-                        dropped_bg.append((u_spk, u_txt))
-                else:
-                    filtered_lines.append((u_spk, u_txt))
-            for d_spk, d_txt in dropped_bg:
-                self._ambient_background_log.append(
-                    {"speaker_label": d_spk, "text": d_txt, "ts": now_ts}
-                )
-            if dropped_bg and not filtered_lines:
-                ts_bg = time.strftime("%H:%M:%S")
-                bg_raw = " / ".join(txt for _, txt in dropped_bg)
-                bg_spk = dropped_bg[-1][0]
-                self._log(f"[{ts_bg}] 📻 背景話者スキップ | [{bg_spk}] {bg_raw}")
-                self._emit_chat("system", "判定", f"📻 背景話者スルー: [{bg_spk}] {bg_raw}")
-                self._emit_turn_trace(
-                    speaker=bg_spk,
-                    raw_text=bg_raw,
-                    kana_text=to_hiragana_reading(bg_raw),
-                    is_manual=is_manual,
-                    ai_speaking=ai_speaking,
-                    sec_since_ai=self._sec_since_last_ai(now_ts),
-                    faces=faces,
-                    route="bg_speaker",
-                    outcome="BG_SPEAKER_SKIP",
-                    reason="background_speaker_without_callout",
-                    partials=partials,
-                    echo_checked=echo_checked,
-                    echo_reason=echo_reason,
-                    echo_similarity=echo_similarity,
-                    has_callout=False,
-                    engaged_recently=False,
-                    queue_wait_ms=queue_wait_ms,
-                    total_ms=(time.monotonic() - turn_started) * 1000.0,
-                )
-                return
-            if dropped_bg:
-                self._log(
-                    f"  📻 [BG FILTER] 背景話者 {len(dropped_bg)} 件を分離し、人間の発話のみ処理"
-                )
-                merged_lines = filtered_lines
-                primary_spk = merged_lines[-1][0]
-
         combined_raw = " / ".join(txt for _, txt in merged_lines)
         combined_kana = to_hiragana_reading(combined_raw)
         sec_since_ai = self._sec_since_last_ai(now_ts)
@@ -411,7 +357,7 @@ class TurnHandlerMixin:
             self._ambient_background_log.append(
                 {"speaker_label": primary_spk, "text": combined_raw, "ts": now_ts}
             )
-            self._record_speaker_silent({u_spk for u_spk, _ in merged_lines})
+            self._record_speaker_outcome({u_spk for u_spk, _ in merged_lines}, replied=False, now_ts=now_ts)
             self._log(f"[{ts}] 📺 カメラ無発話スキップ (Direct) | [{primary_spk}] {combined_raw} (faces={face_names})")
             self._emit_chat("system", "判定", f"📺 カメラ無発話スルー: {combined_raw}")
             self._emit_turn_trace(
@@ -545,6 +491,7 @@ class TurnHandlerMixin:
             if ai_speaking
             else ""
         )
+        speaker_context_line = self._format_speaker_context([u_spk for u_spk, _ in merged_lines], now_ts)
         prompt = (
             f"{header}\n"
             f"{ambient_block}"
@@ -552,6 +499,7 @@ class TurnHandlerMixin:
             f"{self._permission_prompt_block()}"
             f"{self._report_offer_prompt_block()}"
             f"AI発話中(ai_speaking): {ai_speaking} / 前回AI発話からの経過秒数: {sec_since_ai}\n"
+            f"{speaker_context_line}"
             f"{speaking_note}"
             f"カメラ顔情報: {faces}\n"
             f"最新発話:\n{utterance_lines}\n"
@@ -588,12 +536,21 @@ class TurnHandlerMixin:
             self._emit_chat("ai", self.settings.agent_name, seg)
             await self.tts.enqueue(seg)
 
+        last_dlg_spk = getattr(self, "_last_dialogue_speaker", None)
+        is_other_speaker = bool(
+            last_dlg_spk
+            and primary_spk
+            and primary_spk != "MANUAL"
+            and primary_spk != last_dlg_spk
+            and not has_callout
+        )
         if (
             not turn_skip_tts
             and not ai_speaking
             and not is_manual
             and forced_action is None
             and self.tts.available
+            and not is_other_speaker
         ):
             filler_task = asyncio.create_task(
                 self._maybe_play_filler(
@@ -718,7 +675,7 @@ class TurnHandlerMixin:
         elif effective_spoken:
             self._last_activity_ts = time.monotonic()
             self._last_ai_reply_ts = self._last_activity_ts
-            self._record_speaker_engaged({u_spk for u_spk, _ in merged_lines})
+            self._record_speaker_outcome({u_spk for u_spk, _ in merged_lines}, replied=True, now_ts=self._last_activity_ts)
             self._ai_dialogue_history.append(
                 {"role": "user", "speaker_label": primary_spk, "text": combined_raw, "ts": self._last_activity_ts}
             )
@@ -749,8 +706,8 @@ class TurnHandlerMixin:
                     {"speaker_label": primary_spk, "text": combined_raw, "ts": now_ts}
                 )
                 self._last_ambient_sent_to_claude_ts = max(self._last_ambient_sent_to_claude_ts, now_ts)
-                if res.is_silent and not res.dispatched_tasks and not has_callout:
-                    self._record_speaker_silent({u_spk for u_spk, _ in merged_lines})
+                if res.is_silent and not res.dispatched_tasks:
+                    self._record_speaker_outcome({u_spk for u_spk, _ in merged_lines}, replied=False, now_ts=now_ts)
                 self._log(f"[{ts}] 🤫 聞き流し (Direct {claude_ms:.0f}ms) | [{primary_spk}] {combined_raw} (faces={face_names})")
                 self._emit_chat("system", "判定", f"🤫 聞き流し: {combined_raw}")
                 decision_label = "DIRECT_PROACTIVE" if res.dispatched_tasks else "DIRECT_SILENT"

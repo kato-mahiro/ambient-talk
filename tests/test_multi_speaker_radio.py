@@ -1,4 +1,4 @@
-"""Tests for multi-speaker separation, per-speaker quiet waits, and background radio suppression."""
+"""Tests for multi-speaker separation, per-speaker quiet waits, and LLM speaker context."""
 
 from __future__ import annotations
 
@@ -55,7 +55,6 @@ async def test_per_speaker_endpoint_hold_and_speak_quiet_ignore_continuous_radio
         stt_speak_quiet_sec=0.12,
         stt_speak_max_wait_sec=3.0,
     )
-    orch._background_speakers.add("S1")
     now = time.monotonic()
     orch._last_partial_by_speaker["S2"] = now - 0.02
     orch._last_partial_by_speaker["S1"] = now
@@ -71,7 +70,7 @@ async def test_per_speaker_endpoint_hold_and_speak_quiet_ignore_continuous_radio
     radio_task = asyncio.create_task(_radio_chatter())
     try:
         t0 = time.monotonic()
-        orch._hold_endpoint_segments([("S1", "ラジオのニュースです"), ("S2", "今何時？")])
+        orch._hold_endpoint_segments([("S2", "今何時？")])
         await asyncio.wait_for(orch._utterance_queue.get(), timeout=0.8)
         elapsed_hold = time.monotonic() - t0
         # Flushed based on S2's quiet (~0.12s), NOT blocked up to max_hold (3.0s) by S1 radio!
@@ -87,13 +86,37 @@ async def test_per_speaker_endpoint_hold_and_speak_quiet_ignore_continuous_radio
 
 
 @pytest.mark.asyncio
-async def test_background_speaker_auto_marked_filtered_and_unmarked_on_callout(tmp_path: Path) -> None:
-    orch = _make_orch(tmp_path, background_speaker_silent_streak=2)
-    orch.claude_main.send = AsyncMock(  # type: ignore[method-assign]
-        return_value=ClaudeTurnResult(session_id="s1", full_text="<silent/>", spoken_segments=[], is_silent=True)
-    )
+async def test_all_speakers_reach_llm_with_speaker_context_and_no_other_speaker_filler(tmp_path: Path) -> None:
+    orch = _make_orch(tmp_path)
+    orch.tts.available = True
+    filler_mock = AsyncMock(return_value=False)
+    orch._maybe_play_filler = filler_mock  # type: ignore[method-assign]
 
-    # Two consecutive <silent/> turns from S1 (radio) with no camera faces -> S1 marked background
+    captured_prompts: list[str] = []
+    next_result: list[ClaudeTurnResult] = [
+        ClaudeTurnResult(session_id="s1", full_text="<silent/>", spoken_segments=[], is_silent=True),
+        ClaudeTurnResult(session_id="s1", full_text="<silent/>", spoken_segments=[], is_silent=True),
+        ClaudeTurnResult(
+            session_id="s1",
+            full_text="<speak>うん、きこえてるよ。</speak>",
+            spoken_segments=["うん、きこえてるよ。"],
+        ),
+        ClaudeTurnResult(session_id="s1", full_text="<silent/>", spoken_segments=[], is_silent=True),
+        ClaudeTurnResult(
+            session_id="s1",
+            full_text="<speak>じゅうにじ だよ。</speak>",
+            spoken_segments=["じゅうにじ だよ。"],
+        ),
+    ]
+
+    async def _capture_send(prompt: str, *, silent_mode: bool = False, on_speak=None) -> ClaudeTurnResult:
+        await asyncio.sleep(0)
+        captured_prompts.append(prompt)
+        return next_result.pop(0)
+
+    orch.claude_main.send = _capture_send  # type: ignore[method-assign]
+
+    # 1-2) Two <silent/> turns from S1 -> no hardcoded drop; both reach LLM and record factual stats
     for line in ("次のニュースをお伝えします。", "関東地方の天気です。"):
         await orch._handle_direct_utterance(
             spk="S1",
@@ -104,70 +127,59 @@ async def test_background_speaker_auto_marked_filtered_and_unmarked_on_callout(t
             ai_speaking=False,
             now_ts=time.monotonic(),
         )
-    assert orch.claude_main.send.await_count == 2
-    assert "S1" in orch._background_speakers
-
-    # 3rd turn from S1 without callout -> skipped locally without calling LLM!
-    await orch._handle_direct_utterance(
-        spk="S1",
-        raw_seg="ここでコマーシャルです。",
-        is_manual=False,
-        forced_action=None,
-        faces=[],
-        ai_speaking=False,
-        now_ts=time.monotonic(),
-    )
-    assert orch.claude_main.send.await_count == 2  # unchanged!
-
-    # Mixed batch [S1 radio, S2 owner] -> S1 is stripped, ONLY S2 reaches the LLM
-    captured_prompts: list[str] = []
-
-    async def _capture_send(prompt: str, *, silent_mode: bool = False, on_speak=None) -> ClaudeTurnResult:
-        captured_prompts.append(prompt)
-        return ClaudeTurnResult(
-            session_id="s1",
-            full_text="<speak>じゅうにじ だよ。</speak>",
-            spoken_segments=["じゅうにじ だよ。"],
-        )
-
-    orch.claude_main.send = _capture_send  # type: ignore[method-assign]
-    await orch._utterance_queue.put(("S2", "今何時？", False, None))
-    await orch._handle_direct_utterance(
-        spk="S1",
-        raw_seg="ただいまの時刻をお知らせします。",
-        is_manual=False,
-        forced_action=None,
-        faces=[],
-        ai_speaking=False,
-        now_ts=time.monotonic(),
-    )
-    assert len(captured_prompts) == 1
-    latest_section = captured_prompts[0].split("最新発話:", 1)[1]
-    assert "今何時？" in latest_section
-    assert "ただいまの時刻をお知らせします。" not in latest_section
-    assert any(
-        e["speaker_label"] == "S1" and "ただいまの時刻をお知らせします。" in e["text"]
-        for e in orch._ambient_background_log
-    )
-    assert "S2" in orch._active_dialogue_speakers
-
-    # Safety valve: if S1 utters a callout keyword, background status is immediately cleared
-    await orch._handle_direct_utterance(
-        spk="S1",
-        raw_seg="もしもし、聞こえる？",
-        is_manual=False,
-        forced_action=None,
-        faces=[],
-        ai_speaking=False,
-        now_ts=time.monotonic(),
-    )
-    assert "S1" not in orch._background_speakers
     assert len(captured_prompts) == 2
+
+    # 3) Owner S2 talks and receives a reply -> becomes _last_dialogue_speaker
+    await orch._handle_direct_utterance(
+        spk="S2",
+        raw_seg="聞こえてる？",
+        is_manual=False,
+        forced_action=None,
+        faces=[],
+        ai_speaking=False,
+        now_ts=time.monotonic(),
+    )
+    assert orch._last_dialogue_speaker == "S2"
+    filler_mock.reset_mock()
+
+    # 4) Another S1 line arrives -> still reaches LLM (no code auto-filter!), with rich speaker context,
+    #    and does NOT trigger speculative filler because S1 != last dialogue speaker S2.
+    await orch._handle_direct_utterance(
+        spk="S1",
+        raw_seg="発表では動かせる？",
+        is_manual=False,
+        forced_action=None,
+        faces=[],
+        ai_speaking=False,
+        now_ts=time.monotonic(),
+    )
+    assert len(captured_prompts) == 4
+    prompt_s1 = captured_prompts[3]
+    assert "話者情報(参照): 今回の話者=[S1]" in prompt_s1
+    assert "直近で会話していた話者=S2" in prompt_s1
+    assert "今回とは別話者" in prompt_s1
+    assert "S1(会話0回・聞き流し2回)" in prompt_s1
+    assert "S2(会話1回・聞き流し0回)" in prompt_s1
+    assert filler_mock.await_count == 0
+
+    # 5) Owner S2 speaks again -> prompt notes "今回と同じ話者" and filler is allowed
+    await orch._handle_direct_utterance(
+        spk="S2",
+        raw_seg="今何時？",
+        is_manual=False,
+        forced_action=None,
+        faces=[],
+        ai_speaking=False,
+        now_ts=time.monotonic(),
+    )
+    assert len(captured_prompts) == 5
+    assert "今回と同じ話者" in captured_prompts[4]
+    assert filler_mock.await_count == 1
 
 
 @pytest.mark.asyncio
 async def test_local_no_mouth_does_not_pollute_dialogue_history(tmp_path: Path) -> None:
-    orch = _make_orch(tmp_path, background_speaker_silent_streak=2)
+    orch = _make_orch(tmp_path)
     orch.claude_main.send = AsyncMock()  # type: ignore[method-assign]
     silent_face = [{"face_id": "face_001", "looking_at_cam": False, "mouth_moving": False}]
 
@@ -184,4 +196,4 @@ async def test_local_no_mouth_does_not_pollute_dialogue_history(tmp_path: Path) 
         )
     assert orch.claude_main.send.await_count == 0
     assert len(orch._ai_dialogue_history) == 0
-    assert "S1" in orch._background_speakers
+    assert orch._speaker_stats["S1"]["silent"] == 2

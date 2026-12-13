@@ -72,13 +72,10 @@ class SpeechIoMixin:
         hold = max(0.05, float(getattr(self.settings, "stt_endpoint_hold_sec", 0.9)))
         max_hold = max(hold, float(getattr(self.settings, "stt_endpoint_hold_max_sec", 6.0)))
         deadline = self._endpoint_hold_started_ts + max_hold
-        bg_spks: set[str] = getattr(self, "_background_speakers", set())
         try:
             while not self._stopped:
                 buffered_spks = {s for s, _ in self._endpoint_hold_segs}
-                non_bg = buffered_spks - bg_spks
-                watched = non_bg if non_bg else buffered_spks
-                last_ts = self._last_partial_for_speakers(watched)
+                last_ts = self._last_partial_for_speakers(buffered_spks)
                 quiet = time.monotonic() - last_ts
                 if (quiet >= hold and not self._owner_visibly_speaking()) or time.monotonic() >= deadline:
                     break
@@ -87,8 +84,7 @@ class SpeechIoMixin:
             return
         segs = self._endpoint_hold_segs
         buffered_spks = {s for s, _ in segs}
-        non_bg = buffered_spks - bg_spks
-        last_ts = self._last_partial_for_speakers(non_bg if non_bg else buffered_spks)
+        last_ts = self._last_partial_for_speakers(buffered_spks)
         quiet_for = time.monotonic() - last_ts
         self._endpoint_hold_segs = []
         self._endpoint_hold_started_ts = 0.0
@@ -385,11 +381,7 @@ class SpeechIoMixin:
                         plain = " ".join(s.text for s in all_segs).strip()
                         if plain and (not self._recent_partials or self._recent_partials[-1] != plain):
                             self._recent_partials.append(plain)
-                        bg_spks: set[str] = getattr(self, "_background_speakers", set())
                         by_spk: dict[str, float] = getattr(self, "_last_partial_by_speaker", {})
-                        callout_fn = getattr(self, "_has_callout_hint", None)
-                        has_callout_p = bool(callout_fn(plain)) if (callable(callout_fn) and plain) else False
-                        non_bg_present = any(s not in bg_spks for s in partial_spks) or has_callout_p
                         if self.tts.is_speaking:
                             if plain:
                                 sim = self.echo_guard.text_echo_similarity(plain)
@@ -402,8 +394,7 @@ class SpeechIoMixin:
                                 if sim < self.echo_guard.similarity_threshold and mouth_ok:
                                     for spk_p in partial_spks:
                                         by_spk[spk_p] = now_p
-                                    if non_bg_present:
-                                        self._last_partial_ts = now_p
+                                    self._last_partial_ts = now_p
                                     # Stop immediately on the live partial instead of waiting for endpoint + agent round-trip.
                                     should_barge, barge_reason = self._evaluate_partial_barge_in(plain, faces_now)
                                     if should_barge:
@@ -418,8 +409,7 @@ class SpeechIoMixin:
                         else:
                             for spk_p in partial_spks:
                                 by_spk[spk_p] = now_p
-                            if non_bg_present:
-                                self._last_partial_ts = now_p
+                            self._last_partial_ts = now_p
 
                 def _on_endpoint(final_segs: list[SpeakerSegment]) -> None:
                     self._set_live_stt("")
