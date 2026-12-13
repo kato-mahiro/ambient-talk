@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import Settings
-from .presets import apply_agent_cli_overrides
+from .presets import apply_agent_cli_overrides, load_custom_agent_presets
 from .protocol import DIRECT_SYSTEM_PROMPT, MAIN_SYSTEM_PROMPT
 
 # Safe runtime setting keys that a project `.ambient-talk/config.toml` is allowed to override.
@@ -263,10 +263,12 @@ def resolve_layered_settings(
     cli_sub_agent: str | None = None,
     cli_model: str | None = None,
     cli_sub_model: str | None = None,
+    cli_trust_agent: bool = False,
 ) -> tuple[Settings, ResponseStyle, ProjectConfig]:
     """Merge settings with strict precedence: CLI > Project config > .env / defaults."""
     project_cfg = load_project_config(work_dir)
     response_style = load_response_style(workspace_dir, work_dir)
+    custom_presets = load_custom_agent_presets(workspace_dir, work_dir=work_dir)
 
     settings = (
         base_settings.model_copy(update=project_cfg.settings_overrides)
@@ -290,9 +292,10 @@ def resolve_layered_settings(
             sub_agent=project_cfg.sub_agent,
             model=project_cfg.model,
             sub_model=project_cfg.sub_model,
+            custom_presets=custom_presets,
         )
 
-    if any((cli_agent, cli_main_agent, cli_sub_agent, cli_model, cli_sub_model)):
+    if any((cli_agent, cli_main_agent, cli_sub_agent, cli_model, cli_sub_model, cli_trust_agent)):
         settings = apply_agent_cli_overrides(
             settings,
             agent=cli_agent,
@@ -300,6 +303,8 @@ def resolve_layered_settings(
             sub_agent=cli_sub_agent,
             model=cli_model,
             sub_model=cli_sub_model,
+            trust_agent=cli_trust_agent,
+            custom_presets=custom_presets,
         )
 
     return settings, response_style, project_cfg

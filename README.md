@@ -1,22 +1,104 @@
-# ambient-talk — 常時稼働アンビエント音声対話エージェント「ドロシー」
+# ambient-talk — 常時稼働アンビエント音声対話エージェント
 
-PC の前で普通に話すだけで、呼びかけ・質問・会話の続きにだけ声で答える常駐エージェントです（愛称「ドリー」）。
-人間同士の会話や独り言、テレビの音は聞き流します。重い作業は裏のサブエージェントに任せ、危険な操作は声で承認を取ります。
+PC の前で普通に話すだけで、呼びかけ・質問・会話の続きにだけ声で応答し、人間同士の会話や独り言・テレビの音は静かに聞き流す常駐音声対話システムです。  
+調査・ファイル編集・コマンド実行などの重い作業は裏のコーディングエージェントへ委譲し、危険な操作だけ声またはキーボードで承認を取ります。
 
-| 役割 | 使うもの |
-|---|---|
-| 音声認識 (STT) | [Soniox](https://soniox.com) リアルタイム（話者分離付き）＋ SudachiPy のひらがな読み |
-| 顔・口の認識 | MediaPipe + InsightFace(MobileFaceNet) による顔 ID、LR-ASD (ONNX) による「実際に話している人」の判定 |
-| 頭脳 | Claude Code（`claude` CLI を子プロセスで常駐起動。メイン=sonnet、裏タスク=sonnet/opus） |
-| 音声合成 (TTS) | ElevenLabs Flash v2.5（Vercel AI Gateway 経由）。ローカルの Supertonic / Kokoro / VOICEVOX も選択可 |
-| エコー対策 | Linux: PipeWire WebRTC AEC / macOS: CoreAudio VoiceProcessingIO（自動有効）＋ アプリ側 `EchoGuard` |
-| ログ | MySQL 8（ngram 全文検索） |
+> **設計方針**: `ambient-talk` 本体は「音声 I/O（STT / TTS / AEC / バージイン）」「常時対話の制御」「任意エージェントと対象プロジェクトの安全な接続」に専念します。特定のエージェント製品や個人設定に依存せず、どのプロジェクトフォルダでも使えます。
+
+---
+
+## モード一覧（5 つの切り替え軸）
+
+`ambient-talk` の挙動は次の 5 つの軸で決まります。
+
+| 軸 | モード / オプション | 内容 |
+|---|---|---|
+| **1. 稼働状態**（実行中） | **ACTIVE** ↔ **SLEEP**（`Ctrl+M` / 無音タイムアウト） | **ACTIVE**: 常時 STT で聞き取り・自律応答。<br>**SLEEP**: STT を止めて API コスト 0 にし、呼びかけ語か `Ctrl+M` で復帰（裏タスクは継続）。 |
+| **2. 画面 UI** | **デバッグ TUI**（既定） / **表情画面**（`--face`） | 既定はログ・裏タスク・顔スコア・承認待ち・テキスト入力欄を表示する監視/開発画面。<br>`--face` は大きな目のアニメーション＋チャット履歴の会話向け画面。 |
+| **3. 使うエージェント** | `--agent` / `--main-agent` / `--sub-agent` | `claude`（Claude Code CLI）、`opencode`、`acp`、ユーザー定義名（`agents.toml`）、または `"agy acp"` 等の ACP コマンド直接指定。メインと裏で別エージェントを混在可能。 |
+| **4. 応答判定方式** | **Direct**（既定 / `--no-jev`） / **Jev**（`--use-jev`） | **Direct**: メインエージェント自身が `<speak>` / `<silent/>` / `<wait/>` / `<stop_tts/>` を直接判定。<br>**Jev**: 軽量モデルで話しかけスコアを事前判定してからメインへ渡す。 |
+| **5. センサー入力** | **フル**（マイク＋カメラ） / `--no-camera` / `--no-mic` | カメラなし（音声のみ）や、マイクなし（TUI のテキスト入力のみで開発・テスト）にも対応。AEC は macOS=CoreAudio VPIO、Linux=PipeWire を自動利用。 |
+
+---
+
+## よくある起動パターン
+
+```bash
+# 1) 現在のフォルダで起動（既定のデバッグ TUI）
+uv run ambient-talk run
+
+# 2) 会話向けの表情画面で起動
+uv run ambient-talk run --face
+
+# 3) 別のプロジェクトフォルダを対象にして起動（対象リポジトリを汚さない）
+uv run ambient-talk run -C ~/Projects/my-app
+
+# 4) 好きな ACP 対応エージェントで起動（例: agy / opencode / gemini）
+uv run ambient-talk run --agent "agy acp" --trust-agent
+uv run ambient-talk run --agent opencode
+uv run ambient-talk run --agent "gemini --acp" --trust-agent
+
+# 5) メイン窓口と裏エージェントを別々に組み合わせる
+uv run ambient-talk run --main-agent "agy acp" --sub-agent claude --trust-agent
+uv run ambient-talk run --main-agent claude --model sonnet --sub-agent opencode
+
+# 6) カメラなし / マイクなし（テキスト入力だけで動作確認）
+uv run ambient-talk run --no-camera
+uv run ambient-talk run --no-camera --no-mic
+```
+
+### 任意のエージェントを短い名前で登録する（`~/.ambient-talk/agents.toml`）
+
+毎回コマンド全体や `--trust-agent` を打つ代わりに、`~/.ambient-talk/agents.toml` に好きなエージェントを定義できます（特定エージェント名をコードへ固定しない設計です）。
+
+```toml
+[agents.agy]
+command = "agy acp"
+trust_unverified = true
+# model = "..."  # 必要なら既定モデルを指定
+
+[agents.gemini]
+command = "gemini --acp"
+trust_unverified = true
+
+[agents.opencode]
+command = "opencode acp"
+```
+
+登録すると以降は短い名前で起動できます：
+
+```bash
+uv run ambient-talk run --agent agy
+uv run ambient-talk run --main-agent agy --sub-agent gemini
+```
+
+> **セキュリティ**: 未検証 ACP エージェントの起動許可（`trust_unverified = true`）はユーザー自身の `~/.ambient-talk/agents.toml`、CLI の `--trust-agent`、または `.env` の `ACP_TRUST_UNVERIFIED_AGENT=true` からのみ有効です。クローンしたリポジトリ内の `.ambient-talk/agents.toml` からは許可されません。また実行中も未承認の危険ツールが動こうとした場合はホスト側ガードが即座に中断します。  
+> ※現在サポートしているプロトコルは **Claude CLI（`stream-json`）** と **標準 ACP（Agent Client Protocol）** です。ACP 非対応 CLI（例: `pi --mode rpc`）は外部 ACP ブリッジまたは将来の個別アダプタで対応予定です。
+
+---
+
+## 設定ファイルとフォルダの役割
+
+設定は **「喋り方」「プロジェクト作業方針」「エージェント定義」「環境変数」「セッション状態」** に分離されています。
+
+| ファイル / 場所 | 役割 | 優先順位・備考 |
+|---|---|---|
+| `~/.ambient-talk/response.md` | **デフォルトの応答方針（喋り方・反応スタイル）** | 初回自動生成。個人好みの口調や長さはここに書く |
+| `<project>/.ambient-talk/response.md` | **プロジェクト固有の喋り方上書き** | 存在するときだけデフォルトより優先 |
+| `<project>/.ambient-talk/project.md` | **プロジェクト作業方針**（コード規約・進め方） | 喋り方とは独立して適用 |
+| `<project>/.ambient-talk/config.toml` | **プロジェクト別の既定エージェント・安全設定** | `CLI 引数 > config.toml > .env > 既定値` |
+| `<project>/AGENTS.md` | **エージェント共通の開発ガイド** | どのコーディングエージェントからも参照可能 |
+| `~/.ambient-talk/agents.toml` | **ユーザー定義エージェントプリセット** | 任意の ACP エージェントを短縮名で登録 |
+| `~/.ambient-talk/projects/<slug>_<hash>/` | **セッション ID 等の永続状態** | 対象リポジトリ内にゴミを作らないための外部保存先 |
+| `.env` | **API キー・DB 接続・名前・音声/閾値設定** | 機密情報を含むため絶対にコミットしない |
+
+---
 
 ## アーキテクチャ
 
 ```mermaid
 flowchart LR
-    Mic[マイク] --> AEC[PipeWire echo-cancel<br/>ambient_aec_source]
+    Mic[マイク] --> AEC[AEC<br/>macOS VPIO / Linux PipeWire]
     AEC --> STT[Soniox STT<br/>raw + kana + 話者]
     Cam[カメラ] --> Face[顔ID / 視線 / 口]
     AEC --> ASD[LR-ASD<br/>音声と口の同期]
@@ -24,105 +106,78 @@ flowchart LR
     STT --> Orch[Orchestrator<br/>ACTIVE / SLEEP]
     ASD --> Orch
     Face --> Orch
-    Orch <--> Main[Claude メインセッション<br/>speak / silent を判定]
-    Main -->|dispatch_task| Sub[裏サブエージェント<br/>sonnet / opus]
+    Orch <--> Main[メイン窓口セッション<br/>Claude / ACP]
+    Main -->|dispatch_task / resume| Sub[裏サブエージェント<br/>Claude / ACP]
     Sub -->|危険な操作| Perm[承認フロー<br/>声 / Ctrl+Y・N]
     Perm --> Orch
-    Main --> TTS[TTS<br/>ElevenLabs Flash 等]
+    Main --> TTS[TTS<br/>Gateway / Supertonic / Kokoro / VOICEVOX]
     TTS --> Spk[スピーカー]
     Spk -.回り込み.-> AEC
-    Orch --> DB[(MySQL<br/>発話ログ)]
+    Orch --> DB[(MySQL 8<br/>発話ログ)]
     Sub -.db-search.-> DB
     Orch --> UI[Textual TUI / --face 表情画面]
 ```
 
-主なコード（`src/ambient_talk/`）:
+| 役割 | 使うもの |
+|---|---|
+| 音声認識 (STT) | [Soniox](https://soniox.com) リアルタイム（話者分離付き）＋ SudachiPy のひらがな読み |
+| 顔・口の認識 | MediaPipe + InsightFace (MobileFaceNet) による顔 ID、LR-ASD (ONNX) による発話者判定 |
+| 頭脳・裏エージェント | Claude Code CLI（`claude`）および任意の ACP 対応エージェント（`agy acp` / `opencode acp` / `gemini --acp` 等） |
+| 音声合成 (TTS) | Vercel AI Gateway（ElevenLabs Flash v2.5）またはローカル Supertonic / Kokoro / VOICEVOX |
+| エコー対策 | macOS: CoreAudio `VoiceProcessingIO`（自動有効） / Linux: PipeWire WebRTC AEC ＋ アプリ側 `EchoGuard` |
+| ログ・診断 | MySQL 8（ngram 全文検索）＋ ローテーション付き構造化ターンログ（`logs/turns.jsonl`） |
 
-- `config.py` / `reading.py` … 設定（`.env` / 環境変数）と SudachiPy のひらがな読み変換
-- `cli/` … エントリポイント（`__init__.py`）、ヘルスチェック（`check.py`）、DB 検索（`db_commands.py`）、診断コマンド（`diag_audio.py`, `diag_camera.py`）
-- `runtime/` … 実行時制御。`orchestrator.py`（全体制御）、`speech_io.py`（STT/スリープ復帰）、`turn_handler.py`（発話処理と応答）、`barge_in.py`（割り込み・相槌・フィラー）、`approval.py`（承認・確認フロー）、`subagents.py`（裏タスク管理）、`report_arbiter.py`（報告タイミング調停）
-- `stt/` … 音声認識。`soniox.py`、`elevenlabs.py`、`local_shadow.py`（ローカル影 STT）、`wake_monitor.py`（SLEEP 中の呼びかけ監視）
-- `tts/` … 音声合成・出力。`player.py`（先読み再生・音量正規化・進捗追跡）、`gateway.py` / `supertonic.py` / `kokoro.py` / `voicevox.py`、`echo_guard.py`（自己発話エコー除去）、`sound_cues.py`（効果音）
-- `agents/` … 頭脳と裏エージェント。`protocol.py`（`<speak>` 等のプロトコル解析）、`presets.py`（エージェント選択プリセット）、`instructions.py`（`response.md` / `project.md` / `config.toml` の読み込み）、`claude_session.py` / `claude_tasks.py`（Claude Code）、`acp_transport.py` / `acp_session.py` / `acp_tasks.py`（ACP/OpenCode）、`permissions.py`（操作の許可/確認/禁止判定）、`workspace.py`（作業フォルダ・状態ディレクトリ管理）、`jev.py` / `decision.py`（Jev 事前フィルタ）
-- `perception/` … 顔 ID・視線・口（`face.py`）、LR-ASD（`asd.py`）、顔登録（`registry.py`）、カメラワーカー（`camera_worker.py`）、モデル自動 DL（`models.py`）
-- `storage/mysql_store.py` … 発話ログ（`sql/init.sql` がスキーマ）
-- `tui/` … デバッグ TUI（`app.py`）と表情画面（`face.py`, `face_art.py`）
-- `tools/` … 補助ツール（`astrology.py`, `stt_compare.py`）
+---
 
-## 必要な環境
+## インストールと初期セットアップ
 
-- Linux（PipeWire + WirePlumber 環境で動作確認済み）または macOS（イヤホンまたは OS のボイスアイソレーション併用推奨）
-- Python 3.12（`>=3.12,<3.13`）と [uv](https://docs.astral.sh/uv/)
-- Docker + Docker Compose（MySQL 8.4、任意で VOICEVOX 用）。自前の MySQL 8 でも可（ngram パーサ必須）
-- Web カメラ（顔・口の認識用。`--no-camera` でカメラなしも可）とマイク・スピーカー
-- [Claude Code](https://docs.claude.com/en/docs/claude-code) の `claude` CLI（インストール済みでログイン済み）
-- API キー: **Soniox**、**Vercel AI Gateway**（TTS 用。`USE_JEV=true` なら Jev 判定にも使用）
+### 必要な環境
+- **OS**: macOS（Apple Silicon / Intel）または Linux（PipeWire + WirePlumber）
+- **Python**: 3.12（`>=3.12,<3.13`）と [uv](https://docs.astral.sh/uv/)
+- **エージェント CLI**: 利用したいものいずれか 1 つ以上（`claude` / `agy` / `opencode` / `gemini` 等、ログイン済み）
+- **API キー**: Soniox（音声認識）、Vercel AI Gateway（クラウド TTS・Jev 用。ローカル TTS のみなら任意）
+- **任意**: Docker + Docker Compose（MySQL 8 発話ログ保存用）、Web カメラ（`--no-camera` で省略可）
 
-## インストール
+### セットアップ手順
 
 ```bash
 git clone <このリポジトリの URL> ambient-talk
 cd ambient-talk
 
-# 1) 依存関係
+# 1) 依存関係インストール
 uv sync
 
-# 2) 設定ファイル（キーを自分の値に書き換える）
+# 2) 設定ファイル作成（API キー・エージェント名・呼びかけ語などを記入）
 cp .env.example .env
 $EDITOR .env
 
-# 3) MySQL を起動（初回に sql/init.sql でテーブルが作られる）
-docker compose up -d mysql          # VOICEVOX も使うなら `docker compose up -d`
+# 3) MySQL を起動（発話ログを使う場合）
+docker compose up -d mysql
 
-# 4) 接続確認（API・DB・モデル）
-uv run ambient-talk check            # Claude 確認を飛ばすなら --skip-claude
+# 4) 環境・疎通チェック
+uv run ambient-talk check --skip-claude
+# ACP エージェントを指定して確認する場合の例:
+uv run ambient-talk check --skip-claude --agent "agy acp" --trust-agent
 ```
 
-ONNX / MediaPipe のモデル（顔検出、顔埋め込み、LR-ASD、VAD）は、初回起動時に `models/` へ自動ダウンロードされます。
-`.env` の `MYSQL_PASSWORD` / `MYSQL_ROOT_PASSWORD` を変える場合は、MySQL コンテナ作成**前**に設定してください（作成後に変えるなら `docker compose down -v` で作り直し。ログも消えます）。
-
-### オーナーの顔を登録する
+ONNX / MediaPipe モデルは初回起動時に `models/` へ自動ダウンロードされます。  
+カメラを使う場合は、最初にオーナーの顔を登録しておくとバージイン（割り込み停止）と誤反応防止の精度が上がります：
 
 ```bash
-uv run ambient-talk cam-test --enroll-owner   # 本人の顔を face_owner として登録
-uv run ambient-talk cam-test --list           # 登録済み ID を確認
-uv run ambient-talk cam-test --pin face_001 "名前"   # 他の人を名前付きで固定
+uv run ambient-talk cam-test --enroll-owner         # 本人の顔を face_owner として登録
+uv run ambient-talk cam-test --list                 # 登録済み ID 一覧
+uv run ambient-talk cam-test --pin face_001 "名前"  # 同席者を名前付きで固定
 ```
 
-顔の特徴量は `data/faces.json` にローカル保存されます（個人の生体情報なので公開しないこと。`.gitignore` 済み）。
+---
 
-## 設定（環境変数）
+## エコー対策（OS 別）
 
-すべて `.env`（または環境変数）で上書きできます。名前は `src/ambient_talk/config.py` の項目名の大文字版です。全項目は `.env.example` と `config.py` を参照してください。主なもの:
+### macOS
+標準の CoreAudio **`VoiceProcessingIO`** を使った全二重ハードウェア補助 AEC が**自動で有効**になります（仮想オーディオドライバやイヤホン不要、人間の割り込み発話もそのまま通ります）。起動ログおよび `ambient-talk check` で `AEC: macOS CoreAudio VoiceProcessingIO` と表示されていれば有効です。無効化したい場合は `.env` で `MACOS_AEC_ENABLED=false` を設定します。
 
-| 変数 | 既定値 | 意味 |
-|---|---|---|
-| `AI_GATEWAY_API_KEY` | (空) | Vercel AI Gateway のキー。TTS と Jev 判定に使用 |
-| `SONIOX_API_KEY` | (空) | Soniox STT のキー |
-| `MYSQL_HOST` / `PORT` / `DATABASE` / `USER` / `PASSWORD` | 127.0.0.1 / 3306 / ambient_talk / ambient / (空) | 発話ログ DB の接続先。**`MYSQL_PASSWORD` は必須（既定値なし）** |
-| `MYSQL_ROOT_PASSWORD` | (なし・必須) | docker-compose の root パスワード（`docker compose` 実行時に必要） |
-| `TTS_BACKEND` | `gateway` | `gateway` / `supertonic` / `kokoro` / `voicevox` |
-| `GATEWAY_TTS_VOICE` | `morioki` | ElevenLabs の声プリセット |
-| `TTS_NORMALIZE_ENABLED` | `true` | 文ごとの音量正規化（RMS 目標、ゲイン 0.5〜2.0 倍に制限） |
-| `TTS_DUCKING_ENABLED` / `TTS_DUCK_GAIN` | `false` / `0.2` | 他者発話中の TTS 音量低下。有効でもオーナーの顔が見えて口が動いているときだけ作動 |
-| `BARGE_IN_ON_OWNER_MOUTH` | `true` | オーナーが口を動かして話し出したら、STT の途中結果の時点で TTS を即停止 |
-| `BARGE_IN_MIN_CHARS` | `4` | 途中結果が何文字で停止するか。相槌（「うん」等）とエコーは無視。「ストップ」「待って」等は即停止 |
-| `USE_JEV` | `false` | `true` で Jev による事前フィルタを使う（既定は Claude が直接判定） |
-| `ACTIVE_TIMEOUT_SECONDS` | `600` | 無操作でこの秒数経過すると自動スリープ |
-| `AGENT_NAME` / `AGENT_ALIASES` / `WAKE_WORD` | ドロシー / ドリー,ドロシー / ドリー | 呼びかけ名 |
-| `CLAUDE_MAIN_MODEL` / `CLAUDE_SUB_MODEL` | `sonnet` / `opus` | メイン会話と裏タスクの既定モデル |
-| `CLAUDE_WORKSPACE_DIR` | `~/.ambient-talk` | Claude の専用ワークスペース。初回に `CLAUDE.md` を自動生成 |
-| `CLAUDE_SESSION_ID` / `CLAUDE_SESSION_NAME` | (空) / `ambient-talk-dory` | 固定セッション。空ならワークスペースの `session.json` に保存して再利用 |
-| `CLAUDE_AUTOCOMPACT_PCT` | `20` | メインセッションを自動コンパクションする閾値（コンテキスト使用率 %）。`0` で Claude 既定 |
-| `OBSIDIAN_VAULT_DIR` | (空=ノート連携なし) | Obsidian Vault 等のノート置き場。例: `/path/to/your/vault` |
-| `CLAUDE_ADD_DIRS` | (空=追加なし) | 裏エージェントに追加で許すディレクトリ（カンマ区切り）。例: `/path/to/your/vault,/path/to/your/projects` |
-| `PERMISSION_TIMEOUT_SEC` | `90` | 承認待ちを放置したときの自動拒否までの秒数 |
-| `CAMERA_INDEX` / `CAMERA_FPS` | `0` / `12` | カメラ番号とフレームレート |
-| `ADDRESS_THRESHOLD` など | 0.60 前後 | 呼びかけ・割り込み等の判定しきい値（Jev モードで主に使用） |
-
-## PipeWire の echo-cancel 設定
-
-スピーカーから出た自分の声をマイクが拾って自己応答するのを防ぐため、WebRTC AEC を通した仮想マイク `ambient_aec_source` を作ります。
+### Linux（PipeWire）
+WebRTC AEC を通した仮想マイク `ambient_aec_source` を作成すると、`ambient-talk` が起動時に自動で `PULSE_SOURCE=ambient_aec_source` を選択します（macOS では無視されます）。
 
 ```bash
 mkdir -p ~/.config/pipewire/pipewire.conf.d
@@ -151,73 +206,97 @@ context.modules = [
     }
 ]
 EOF
-systemctl --user restart pipewire pipewire-pulse wireplumber   # 設定の反映
-pactl list short sources | grep ambient_aec_source               # 出ていれば成功
+systemctl --user restart pipewire pipewire-pulse wireplumber
+pactl list short sources | grep ambient_aec_source
 ```
 
-このファイルがあると、ambient-talk は自動で `PULSE_SOURCE=ambient_aec_source` を設定し、入力に AEC 済みマイクを選びます（`cli/__init__.py` / `stt/soniox.py`）。ファイルが無い場合は既定のマイクをそのまま使うため、スピーカー使用時は自己応答しやすくなります（イヤホンなら不要）。
+---
 
-## 起動方法
+## TUI 操作キーと CLI コマンド
 
-```bash
-uv run ambient-talk run            # デバッグ・監視 TUI（スコア、ログ、裏タスク、承認待ちを表示）
-uv run ambient-talk run --face     # 会話用の表情画面（大きな目のアニメーション＋チャット履歴）
-```
+### TUI キー操作
+| キー | 動作 |
+|---|---|
+| `Ctrl+M` | ACTIVE / SLEEP モード切替 |
+| `Ctrl+S` | TTS 再生を即停止（バージイン） |
+| `Ctrl+Y` / `Ctrl+N` | 承認待ちの操作・裏タスクを 許可 / 拒否 |
+| `Ctrl+↑` / `Ctrl+↓` | 話しかけ閾値を調整（±0.05） |
+| `Ctrl+←` / `Ctrl+→` | ASD 口動き閾値を調整（±0.20） |
+| `Ctrl+Q` | 終了 |
 
-主なオプション:
+### サブコマンド一覧
+| コマンド | 用途 |
+|---|---|
+| `ambient-talk run` | 本体起動（`--face`, `--agent`, `--main-agent`, `--sub-agent`, `--model`, `--sub-model`, `--trust-agent`, `-C/--dir`, `--no-camera`, `--no-mic`, `--use-jev`, `--no-jev`, `--session`, `--new-session`, `--device`, `--camera`, `--workspace`） |
+| `ambient-talk check` | 環境・API・AEC・エージェント実行ファイル・ACP 起動設定の一括チェック（`--skip-claude` 対応） |
+| `ambient-talk diag-turns` | 直近ターンの遅延・エコー・バージイン・エラー診断（`--last 10`, `--errors`, `--type turn\|barge_in\|tts_synth`, `--outcome ...`, `--json`, `--fixture`） |
+| `ambient-talk db-recent` / `db-search` | MySQL 発話ログの直近取得（`--minutes 10`）および ngram 全文検索 |
+| `ambient-talk stt-test` | マイク→Soniox 文字起こし単体テスト（`--list-devices` でマイク番号確認） |
+| `ambient-talk tts-test` | TTS 音声合成テスト・声比較（`--backend gateway\|supertonic\|kokoro`, `--compare`, `--no-play`） |
+| `ambient-talk cam-test` / `asd-test` / `jev-test` | カメラ顔認識 / LR-ASD 発話判定 / Jev スコアの単体テスト |
 
-- `--agent claude|opencode|acp` … メイン・裏のエージェントを一括指定（`--main-agent` / `--sub-agent` で個別指定も可）
-- `--model MODEL` / `--sub-model MODEL` … メイン窓口 / 裏タスクのモデルを起動時に上書き
-- `-C DIR` / `--dir DIR`（`--project DIR`）… 作業対象フォルダを指定（省略時は起動時のカレントディレクトリ）。セッション状態は `~/.ambient-talk/projects/...` へ外部保存され、対象リポジトリを汚しません
-- 応答方針（喋り方）とプロジェクト方針の分離：デフォルトの喋り方は `~/.ambient-talk/response.md`（プロジェクト固有 `.ambient-talk/response.md` があれば上書き）。プロジェクト固有の作業方針・設定は `.ambient-talk/project.md` と `.ambient-talk/config.toml` に分離して管理できます
-- `--no-camera` / `--no-mic` … カメラ・マイクを使わない
-- `--camera N` / `--device N` … カメラ番号 / 音声入力デバイス番号（`stt-test --list-devices` で確認）
-- `--use-jev` / `--no-jev` … Jev 事前フィルタの切替
-- `--session ID` / `--new-session` … Claude セッションの指定 / 作り直し
-- `--workspace DIR` … Claude の専用ワークスペース
+---
 
-TUI のキー: `Ctrl+M` スリープ/アクティブ切替、`Ctrl+S` TTS 停止、`Ctrl+Y` / `Ctrl+N` 承認 / 拒否、`Ctrl+↑/↓` 話しかけ閾値、`Ctrl+←/→` ASD 閾値、`Ctrl+Q` 終了。
+## 主な環境変数（`.env`）
 
-動作確認用コマンド: `check`、`stt-test`、`cam-test`、`asd-test`、`jev-test`、`tts-test`。過去の発話は `db-recent --minutes 10` と `db-search "キーワード"`。直近ターンの遅延・エコー・バージイン診断は `diag-turns --last 10`（`--errors` / `--json` / `--fixture` 対応）。
+全項目は [.env.example](.env.example) と [src/ambient_talk/config.py](src/ambient_talk/config.py) を参照してください。
+
+| 変数 | 既定値 | 意味 |
+|---|---|---|
+| `AGENT_NAME` / `AGENT_ALIASES` / `WAKE_WORD` | `アシスタント` / (空) / (空) | エージェントの表示名・呼びかけ名・SLEEP 復帰ワード |
+| `MAIN_BACKEND` / `SUB_BACKEND` | `claude` / `claude` | メイン窓口・裏タスクのバックエンド（`claude` / `acp`） |
+| `ACP_COMMAND` / `ACP_MAIN_COMMAND` / `ACP_SUB_COMMAND` | `opencode acp` / (空) / (空) | ACP 起動コマンド（メイン・裏を個別指定可） |
+| `ACP_MODEL` / `ACP_MAIN_MODEL` | (空) | ACP の既定モデル（空ならエージェント側の既定） |
+| `ACP_TRUST_UNVERIFIED_AGENT` | `false` | 未検証の汎用 ACP エージェントを許可するか |
+| `CLAUDE_MAIN_MODEL` / `CLAUDE_SUB_MODEL` | `sonnet` / `opus` | Claude バックエンド時のメイン・裏モデル |
+| `SONIOX_API_KEY` | (空) | Soniox リアルタイム STT の API キー |
+| `AI_GATEWAY_API_KEY` | (空) | Vercel AI Gateway の API キー（クラウド TTS / Jev 用） |
+| `TTS_BACKEND` | `gateway` | `gateway` / `supertonic` / `kokoro` / `voicevox` |
+| `MACOS_AEC_ENABLED` | `true` | macOS ネイティブ VoiceProcessingIO AEC の有効/無効 |
+| `USE_JEV` | `false` | `false`=Direct 判定（既定）、`true`=Jev 事前フィルタ |
+| `ACTIVE_TIMEOUT_SECONDS` | `600` | 無音でこの秒数経過すると自動 SLEEP |
+| `BARGE_IN_ON_OWNER_MOUTH` / `BARGE_IN_MIN_CHARS` | `true` / `4` | オーナー発話による TTS 即停止条件 |
+| `PERMISSION_TIMEOUT_SEC` | `90` | 承認待ちを放置したときの自動拒否秒数 |
+| `MYSQL_HOST` / `PORT` / `DATABASE` / `USER` / `PASSWORD` | `127.0.0.1` / `3306` / `ambient_talk` / `ambient` / (空) | 発話ログ MySQL 接続先 |
+
+---
 
 ## 主な機能
 
-- **自動スリープ**: `ACTIVE_TIMEOUT_SECONDS`（既定 600 秒）の無音でスリープし、Soniox を止めて API コストを 0 にします。`Ctrl+M` で復帰。スリープ中も裏タスクは続行します。
-- **自律応答**: 呼びかけ・質問・直前の会話の続きにだけ `<speak>` で返答し、それ以外は `<silent/>` で聞き流します。後から「さっきの話どう思う？」と聞かれれば、聞いていた内容を踏まえて答えます。
-- **割り込み停止（バージイン）**: オーナーの顔が見え、LR-ASD が口の動きを確認したうえで発話が始まると、STT の途中結果の時点で TTS と生成を即停止します（相槌と自分の声のエコーは除外）。
-- **音量正規化**: TTS を 1 文ごとに音量を揃えて再生。ダッキングは既定オフ。
-- **自動コンパクション**: メインの Claude セッションが `CLAUDE_AUTOCOMPACT_PCT`（既定 20%）に達すると自動で要約し、常時稼働でも文脈があふれません。
-- **顔・口の認識による誤反応防止**: テレビや動画の声は、口が動いていない人の発話として扱い、反応しません。
-- **サブエージェント**: メインが `dispatch_task` で裏タスク（調査、Obsidian ノートの読み書き、コマンド実行、実装など）を依頼。軽作業は sonnet、本格的な設計・実装は opus。完了すると声で報告し、「止めて」で中止します。
-- **承認フロー**: 裏エージェントのツール操作は `permissions.py` で判定します。通常の読み書きは自動実行、`sudo` / `rm` / `git push` / 外部への送信 / `ssh` / パッケージ管理などは声で「ちょっと確認していい？」と聞きます。「いいよ」「だめ」または `Ctrl+Y` / `Ctrl+N` で応答し、`PERMISSION_TIMEOUT_SEC` で自動拒否。`rm -rf /`、ディスク破壊、`/usr/share/omarchy/` の変更は常に禁止です。
-- **発話ログ**: すべての発話を MySQL に保存（ngram 全文検索）。サブエージェントが過去の会話を検索できます。
+- **自律応答と聞き流し**: 呼びかけ・質問・直前会話の続きにだけ `<speak>` で答え、雑談や独り言は `<silent/>` で聞き流します。後から「さっきの話どう思う？」と振られても直前の内容を踏まえて返答できます。
+- **裏サブエージェントと継続セッション**: 重い調査や実装は `<dispatch_task>` で裏エージェントへ委譲し、完了したら静かなタイミングを見計らって声で報告します。「さっきの続きでテストも足して」のような追加依頼は `<dispatch_task resume="t01">` で前回の文脈を引き継いで続行できます。
+- **音声・キーボード承認フロー**: 通常の読み書きは自動実行し、削除・`sudo`・`git push`・外部送信・機密ファイル編集などは声（「いいよ」「だめ」）または `Ctrl+Y` / `Ctrl+N` で確認を取ります。`rm -rf /` 等の致命的破壊操作は常に拒否します。
+- **割り込み停止（バージイン）**: オーナーが話し出すと STT 途中結果の時点で TTS と生成を即停止し、相槌と自己発話エコーは無視します。中断時にどこまで読み上げたかも記録し、次の返答へ自然に繋ぎます。
+- **自動スリープ**: 一定時間無音なら SLEEP に移行して STT 課金を停止し、呼びかけ語または `Ctrl+M` で復帰します。
 
-## テスト
+---
+
+## 開発・テスト
 
 ```bash
 uv run pytest
 uv run ruff check .
 ```
 
+開発規約・責務方針は [AGENTS.md](AGENTS.md) を参照してください。
+
 ## トラブルシュート
 
 | 症状 | 確認すること |
 |---|---|
-| 自分の声に反応して勝手に答える | `pactl list short sources` に `ambient_aec_source` があるか。無ければ上記の PipeWire 設定を作り再起動。スピーカーの音量を下げる/イヤホン使用も有効 |
-| 何も聞き取らない | SLEEP になっていないか（`Ctrl+M`）。`SONIOX_API_KEY`、`stt-test --list-devices` でマイク番号を確認し `--device` で指定 |
-| 声が出ない / TTS エラー | `AI_GATEWAY_API_KEY`。`tts-test --backend kokoro --no-play` 等でローカル TTS に切り替えて切り分け |
-| DB に接続できない | `docker compose ps`、`.env` の `MYSQL_*` と compose の値が一致しているか。パスワード変更後は DB の作り直しが必要 |
-| カメラが開かない / 顔が出ない | `--camera N`、`cam-test`。使えない環境では `--no-camera`（口の判定なしで動作） |
-| 割り込み停止が効かない / 効きすぎる | オーナー登録（`cam-test --enroll-owner`）の有無、`BARGE_IN_MIN_CHARS`、`BARGE_IN_ON_OWNER_MOUTH` を調整 |
-| 承認が通らない | 短く「いいよ」/「だめ」と言う、または `Ctrl+Y`/`Ctrl+N`。質問調の発話は承認として扱われません |
-| Claude が起動しない | `claude` が PATH にありログイン済みか。`ambient-talk check` で確認 |
-| ログの場所 | `logs/ambient-talk.log`（アプリ） |
+| 自分の声に反応してしまう | `ambient-talk check` で AEC 状態を確認（macOS は `VoiceProcessingIO`、Linux は `ambient_aec_source`）。`diag-turns --errors --last 15` で `ECHO_DROP` の有無も確認可能 |
+| 何も聞き取らない | SLEEP になっていないか（`Ctrl+M`）。`SONIOX_API_KEY` と `stt-test --list-devices` でマイク番号を確認 |
+| ACP エージェントが「未確認のため起動しません」と出る | `--trust-agent` を付けるか、`~/.ambient-talk/agents.toml` に `trust_unverified = true` を設定 |
+| 応答が聞き流し扱い・無音になる | `diag-turns --errors --last 10` でエージェント認証エラーやプロトコル異常を確認 |
+| 声が出ない / TTS エラー | `AI_GATEWAY_API_KEY` を確認するか、`tts-test --backend kokoro --no-play` 等でローカル TTS を切り分け |
+| カメラが開かない | `--camera N` や `cam-test` で確認。カメラ不要なら `--no-camera` |
+| ログの場所 | `logs/ambient-talk.log`（アプリログ）、`logs/turns.jsonl`（構造化ターン診断ログ） |
 
 ## セキュリティ・プライバシー
 
-- `.env`、`logs/`、`data/`（顔の特徴量）、`backups/` は公開しないこと（`.gitignore` 済み）。
-- 常時マイク・カメラを使い、発話内容が Soniox（STT）・Claude・AI Gateway（TTS）へ送信されます。同居人・来客がいる環境では事前に周知してください。
-- 裏エージェントが触れる追加ディレクトリは `CLAUDE_ADD_DIRS` で明示したものだけです（既定は空）。範囲は必要最小限に絞ってください。
+- `.env`、`logs/`、`data/`（顔の特徴量）、`backups/` は絶対にコミット・公開しないでください（`.gitignore` 済み）。
+- 常時マイク・カメラを利用し、発話内容が設定した STT・LLM・TTS サービスへ送信されます。同居人・来客がいる環境では事前に周知してください。
+- 裏エージェントに追加で許可するディレクトリは `CLAUDE_ADD_DIRS` で明示したものだけです（既定は空）。
 
 ## License
 

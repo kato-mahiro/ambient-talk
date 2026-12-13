@@ -211,15 +211,17 @@ class Settings(BaseSettings):
     # ...but are spoken anyway after this many seconds (the background tool call is blocked).
     permission_prompt_max_wait_sec: float = 20.0
 
-    # Main (conversational) session backend: "claude" (default) or "acp" (e.g. OpenCode).
+    # Main (conversational) session backend: "claude" (default) or "acp" (any ACP-compatible agent).
     # Default: deny every tool in the ACP main session; light questions are answered by the prompt
     # alone and hands-on work goes through dispatch. Opt in to a read-only tool overlay if needed.
     main_backend: str = "claude"
     acp_main_readonly_tools_enabled: bool = False  # env: ACP_MAIN_READONLY_TOOLS_ENABLED
+    acp_main_command: str = ""  # empty = fall back to acp_command
     acp_main_model: str = ""  # empty = acp_model, then the agent's own default
     # Background-task backend: "claude" (default, Claude Code CLI) or "acp" (any Agent Client Protocol agent)
     sub_backend: str = "claude"
-    acp_command: str = "opencode acp"  # OpenCode gets a per-process ask-all permission overlay
+    acp_sub_command: str = ""  # empty = fall back to acp_command
+    acp_command: str = "opencode acp"  # fallback ACP command (OpenCode gets a per-process ask-all overlay)
     acp_model: str = ""  # e.g. "opencode-go/deepseek-v4.1-flash"; empty = the agent's own default
     acp_force_ask: bool = True  # inject per-process config so every tool call asks the host (never edits global config)
     acp_trust_unverified_agent: bool = False  # allow ACP agents whose approval behaviour cannot be enforced

@@ -51,21 +51,21 @@ def _add_agent_args(parser: argparse.ArgumentParser) -> None:
         type=str,
         default=None,
         metavar="AGENT",
-        help=f"メイン・裏のエージェントを一括指定 ({presets_txt})",
+        help=f'メイン・裏のエージェントを一括指定 ({presets_txt}、agents.toml 定義名、または "agy acp" 等の ACP コマンド)',
     )
     parser.add_argument(
         "--main-agent",
         type=str,
         default=None,
         metavar="AGENT",
-        help=f"メイン窓口のエージェントを個別指定 ({presets_txt}; --agent より優先)",
+        help=f"メイン窓口のエージェントを個別指定 ({presets_txt}、agents.toml 定義名、または ACP コマンド; --agent より優先)",
     )
     parser.add_argument(
         "--sub-agent",
         type=str,
         default=None,
         metavar="AGENT",
-        help=f"裏サブエージェントを個別指定 ({presets_txt}; --agent より優先)",
+        help=f"裏サブエージェントを個別指定 ({presets_txt}、agents.toml 定義名、または ACP コマンド; --agent より優先)",
     )
     parser.add_argument(
         "--model",
@@ -80,6 +80,11 @@ def _add_agent_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         metavar="MODEL",
         help="裏サブエージェントのモデルを起動時に上書き",
+    )
+    parser.add_argument(
+        "--trust-agent",
+        action="store_true",
+        help="未検証の汎用 ACP エージェント（agy acp / gemini --acp 等）の起動を明示許可する",
     )
     parser.add_argument(
         "-C",
@@ -208,6 +213,7 @@ def resolve_cli_settings(
         sub_agent=getattr(args, "sub_agent", None),
         model=getattr(args, "model", None),
         sub_model=getattr(args, "sub_model", None),
+        trust_agent=bool(getattr(args, "trust_agent", False)),
     )
     if validate_executables:
         validate_agent_executables(updated)
@@ -246,6 +252,7 @@ def resolve_cli_runtime(
         cli_sub_agent=getattr(args, "sub_agent", None),
         cli_model=getattr(args, "model", None),
         cli_sub_model=getattr(args, "sub_model", None),
+        cli_trust_agent=bool(getattr(args, "trust_agent", False)),
     )
     if validate_executables:
         validate_agent_executables(eff_settings)

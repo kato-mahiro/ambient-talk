@@ -142,7 +142,8 @@ def build_agent_launch(
     if not trust_unverified:
         raise AcpUnsafeConfigError(
             f"{Path(argv[0]).name} は承認要求を必ず出す設定にできるか未確認のため起動しません"
-            "（acp_trust_unverified_agent=true で明示的に許可できます）"
+            "（--trust-agent、~/.ambient-talk/agents.toml の trust_unverified = true、"
+            "または ACP_TRUST_UNVERIFIED_AGENT=true で明示的に許可できます）"
         )
     return argv, env
 

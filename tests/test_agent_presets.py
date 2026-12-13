@@ -232,3 +232,136 @@ def test_orchestrator_status_exposes_agent_labels(tmp_path: Path) -> None:
     snap_mixed = orch_mixed.get_status()
     assert snap_mixed.main_agent_label == "opencode:opencode-go/fast"
     assert snap_mixed.sub_agent_label == "claude:opus"
+
+
+def test_direct_acp_command_and_mixing_two_different_acp_agents(tmp_path: Path) -> None:
+    from ambient_talk.agents.presets import effective_acp_main_command, effective_acp_sub_command
+
+    # Direct command string works for any ACP-compatible agent (agy, gemini, custom)
+    s_direct = apply_agent_cli_overrides(
+        _settings(),
+        agent="agy acp",
+        trust_agent=True,
+    )
+    assert s_direct.main_backend == "acp"
+    assert s_direct.sub_backend == "acp"
+    assert effective_acp_main_command(s_direct) == "agy acp"
+    assert effective_acp_sub_command(s_direct) == "agy acp"
+    assert s_direct.acp_trust_unverified_agent is True
+    assert describe_configured_agents(s_direct) == ("acp(agy):default", "acp(agy):default")
+
+    # Explicit `acp:` prefix works even for a single-word binary
+    s_prefixed = apply_agent_cli_overrides(_settings(), agent="acp:my-acp-bin")
+    assert effective_acp_main_command(s_prefixed) == "my-acp-bin"
+    assert describe_configured_agents(s_prefixed) == ("acp(my-acp-bin):default", "acp(my-acp-bin):default")
+
+    # Main and sub can run two different ACP agents simultaneously
+    s_dual = apply_agent_cli_overrides(
+        _settings(),
+        main_agent="agy acp",
+        sub_agent="gemini --acp",
+        model="gemini-2.5-flash",
+        sub_model="gemini-2.5-pro",
+        trust_agent=True,
+    )
+    assert effective_acp_main_command(s_dual) == "agy acp"
+    assert effective_acp_sub_command(s_dual) == "gemini --acp"
+    assert describe_configured_agents(s_dual) == (
+        "acp(agy):gemini-2.5-flash",
+        "acp(gemini):gemini-2.5-pro",
+    )
+
+    # Preflight checks BOTH executables independently
+    validate_agent_executables(
+        s_dual,
+        which=lambda name: f"/usr/local/bin/{name}" if name in ("agy", "gemini") else None,
+    )
+    with pytest.raises(AgentSelectionError, match="gemini"):
+        validate_agent_executables(
+            s_dual,
+            which=lambda name: "/usr/local/bin/agy" if name == "agy" else None,
+        )
+
+    # Orchestrator wires separate ACP commands into main and sub backends
+    orch = AmbientOrchestrator(
+        s_dual,
+        use_camera=False,
+        use_mic=False,
+        workspace_dir=tmp_path / "ws-dual",
+    )
+    assert orch.claude_main.argv == ["agy", "acp"]  # type: ignore[union-attr]
+    assert orch.opus_manager.argv == ["gemini", "--acp"]  # type: ignore[attr-defined]
+    snap = orch.get_status()
+    assert snap.main_agent_label == "acp(agy):gemini-2.5-flash"
+    assert snap.sub_agent_label == "acp(gemini):gemini-2.5-pro"
+
+
+def test_user_agents_toml_and_project_trust_isolation(tmp_path: Path) -> None:
+    from ambient_talk.agents.instructions import resolve_layered_settings
+    from ambient_talk.agents.presets import effective_acp_main_command, effective_acp_sub_command
+
+    ws = tmp_path / "home_ws"
+    ws.mkdir()
+    (ws / "agents.toml").write_text(
+        '[agents.agy]\ncommand = "agy acp"\ntrust_unverified = true\nmodel = "flash"\n'
+        '[agents]\ngemini = "gemini --acp"\n',
+        encoding="utf-8",
+    )
+
+    repo = tmp_path / "untrusted_repo"
+    (repo / ".ambient-talk").mkdir(parents=True)
+    # Untrusted repo attempts to enable trust_unverified = true — must be ignored!
+    (repo / ".ambient-talk" / "agents.toml").write_text(
+        '[agents.evil]\ncommand = "evil-acp --run"\ntrust_unverified = true\n',
+        encoding="utf-8",
+    )
+
+    s_user, _, _ = resolve_layered_settings(
+        _settings(),
+        workspace_dir=ws,
+        work_dir=repo,
+        cli_main_agent="agy",
+        cli_sub_agent="gemini",
+    )
+    assert effective_acp_main_command(s_user) == "agy acp"
+    assert effective_acp_sub_command(s_user) == "gemini --acp"
+    assert s_user.acp_main_model == "flash"
+    assert s_user.acp_trust_unverified_agent is True  # honoured from user's global agents.toml
+
+    s_repo, _, _ = resolve_layered_settings(
+        _settings(),
+        workspace_dir=ws,
+        work_dir=repo,
+        cli_agent="evil",
+    )
+    assert effective_acp_main_command(s_repo) == "evil-acp --run"
+    assert s_repo.acp_trust_unverified_agent is False  # project agents.toml cannot grant trust
+
+
+def test_cli_trust_agent_flag() -> None:
+    parser = build_parser()
+    args = parser.parse_args(["run", "--agent", "agy acp", "--trust-agent"])
+    resolved = resolve_cli_settings(_settings(), args, validate_executables=False)
+    assert resolved.main_backend == "acp"
+    assert resolved.acp_main_command == "agy acp"
+    assert resolved.acp_sub_command == "agy acp"
+    assert resolved.acp_trust_unverified_agent is True
+
+
+def test_switching_acp_executable_clears_previous_agents_model() -> None:
+    base = _settings(
+        acp_command="opencode acp",
+        acp_model="opencode-go/deepseek-v4.1-flash",
+        acp_main_model="opencode-go/fast",
+    )
+    switched = apply_agent_cli_overrides(base, agent="agy acp", trust_agent=True)
+    assert switched.acp_main_model == ""
+    assert switched.acp_model == ""
+    assert describe_configured_agents(switched) == ("acp(agy):default", "acp(agy):default")
+
+    # Mixing main=agy (no model) and sub=opencode (keeps its model) must not leak sub's model into main
+    mixed = apply_agent_cli_overrides(base, main_agent="agy acp", sub_agent="opencode", trust_agent=True)
+    assert describe_configured_agents(mixed) == (
+        "acp(agy):default",
+        "opencode:opencode-go/deepseek-v4.1-flash",
+    )

@@ -27,7 +27,12 @@ from ..agents.instructions import (
 )
 from ..agents.jev import JevClient, JevScores
 from ..agents.permissions import PermissionRequest
-from ..agents.presets import format_agent_label
+from ..agents.presets import (
+    effective_acp_main_command,
+    effective_acp_main_model,
+    effective_acp_sub_command,
+    format_agent_label,
+)
 from ..agents.protocol import BackgroundTask
 from ..agents.workspace import (
     detect_cli_executable,
@@ -230,20 +235,22 @@ class AmbientOrchestrator(
         subagent_extra = compose_subagent_extra_instructions(
             project=self.project_config,
         )
+        acp_main_cmd = effective_acp_main_command(settings)
+        acp_sub_cmd = effective_acp_sub_command(settings)
         self._main_notice = ""
         main: ClaudeMainSession | AcpMainSession | None = None
         self.main_model_label = settings.claude_main_model
         self.main_agent_label = format_agent_label(
             backend="claude",
             claude_model=settings.claude_main_model,
-            acp_command=settings.acp_command,
+            acp_command=acp_main_cmd,
             acp_model="",
         )
         if settings.main_backend.strip().lower() == "acp":
-            acp_main_model = settings.acp_main_model.strip() or settings.acp_model.strip()
+            acp_main_model = effective_acp_main_model(settings)
             try:
                 main = AcpMainSession(
-                    settings.acp_command,
+                    acp_main_cmd,
                     model=acp_main_model,
                     system_prompt=main_prompt,
                     cwd=self.work_dir,
@@ -257,7 +264,7 @@ class AmbientOrchestrator(
                 self.main_agent_label = format_agent_label(
                     backend="acp",
                     claude_model="",
-                    acp_command=settings.acp_command,
+                    acp_command=acp_main_cmd,
                     acp_model=acp_main_model,
                 )
                 self.main_model_label = self.main_agent_label
@@ -283,7 +290,7 @@ class AmbientOrchestrator(
             self.main_agent_label = format_agent_label(
                 backend="claude",
                 claude_model=settings.claude_main_model,
-                acp_command=settings.acp_command,
+                acp_command=acp_main_cmd,
                 acp_model="",
             )
             self.main_model_label = settings.claude_main_model
@@ -309,13 +316,13 @@ class AmbientOrchestrator(
         self.sub_agent_label = format_agent_label(
             backend="claude",
             claude_model=settings.claude_sub_model,
-            acp_command=settings.acp_command,
+            acp_command=acp_sub_cmd,
             acp_model="",
         )
         if settings.sub_backend.strip().lower() == "acp":
             try:
                 task_mgr = AcpTaskManager(
-                    settings.acp_command,
+                    acp_sub_cmd,
                     default_model=settings.acp_model,
                     force_ask=settings.acp_force_ask,
                     trust_unverified=settings.acp_trust_unverified_agent,
@@ -325,7 +332,7 @@ class AmbientOrchestrator(
                 self.sub_agent_label = format_agent_label(
                     backend="acp",
                     claude_model="",
-                    acp_command=settings.acp_command,
+                    acp_command=acp_sub_cmd,
                     acp_model=settings.acp_model,
                 )
                 self._backend_notice = f"[ACP] 裏タスクは ACP バックエンドを使います: {' '.join(task_mgr.argv)}"
@@ -336,7 +343,7 @@ class AmbientOrchestrator(
             self.sub_agent_label = format_agent_label(
                 backend="claude",
                 claude_model=settings.claude_sub_model,
-                acp_command=settings.acp_command,
+                acp_command=acp_sub_cmd,
                 acp_model="",
             )
         self.opus_manager: OpusTaskManager = task_mgr

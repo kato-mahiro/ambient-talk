@@ -7,12 +7,15 @@ from pathlib import Path
 
 import aiomysql
 
+from ..agents.acp_transport import AcpUnsafeConfigError, build_agent_launch
 from ..agents.claude_session import run_claude_probe
 from ..agents.instructions import ProjectConfig, ResponseStyle
 from ..agents.jev import JevClient
 from ..agents.presets import (
     AgentSelectionError,
     describe_configured_agents,
+    effective_acp_main_command,
+    effective_acp_sub_command,
     validate_agent_executables,
 )
 from ..agents.workspace import resolve_app_path
@@ -181,6 +184,21 @@ async def _check_all(
         print(f"[OK]   Agent executables: ready (main={main_label}, sub={sub_label})")
     except AgentSelectionError as exc:
         print(f"[FAIL] Agent executables: {exc}")
+
+    for role_name, backend_name, acp_cmd in (
+        ("main", settings.main_backend, effective_acp_main_command(settings)),
+        ("sub", settings.sub_backend, effective_acp_sub_command(settings)),
+    ):
+        if (backend_name or "").strip().lower() == "acp":
+            try:
+                build_agent_launch(
+                    acp_cmd,
+                    force_ask=settings.acp_force_ask,
+                    trust_unverified=settings.acp_trust_unverified_agent,
+                )
+                print(f"[OK]   ACP launch ({role_name}): {acp_cmd}")
+            except AcpUnsafeConfigError as exc:
+                print(f"[WARN] ACP launch ({role_name}): {exc}")
 
     if skip_claude:
         print("[SKIP] Claude Code CLI: skipped by flag")
