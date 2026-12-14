@@ -17,6 +17,21 @@ class Settings(BaseSettings):
     # API Keys
     ai_gateway_api_key: str = ""
     soniox_api_key: str = ""
+    gemini_api_key: str = ""
+
+    # Gemini Live API (experimental 2-tier Full-Duplex mode)
+    gemini_live_model: str = "gemini-4-live"
+    gemini_live_voice: str = "Aoede"  # Aoede, Kore, Puck, Charon, Fenrir, etc.
+    gemini_live_api_version: str = "v1beta"  # v1beta for gemini-4-live; v1alpha for 2.5 proactive_audio
+    gemini_live_thinking_level: str = "MINIMAL"  # MINIMAL | LOW | MEDIUM | HIGH (Gemini 3/4 Live)
+    gemini_live_thinking_budget: int = 0  # legacy 2.5 models only (0 = fastest, -1 = default)
+    gemini_live_proactive_audio: bool = True  # always-on in gemini-4-live; toggled on 2.5
+    gemini_live_vad_start_sensitivity: str = "LOW"  # LOW | HIGH | DEFAULT
+    gemini_live_vad_end_sensitivity: str = "HIGH"  # LOW | HIGH | DEFAULT
+    gemini_live_vad_silence_ms: int = 400
+    gemini_live_vad_prefix_padding_ms: int = 100
+    gemini_live_context_compression: bool = False  # False avoids 1007 audio-content errors
+    gemini_live_input_rms_threshold: float = 0.015
 
     # Jev (Vercel AI Gateway — pre-reply filler/backchannel classifier)
     jev_endpoint: str = "https://ai-gateway.vercel.sh/v1/evaluate"
@@ -243,8 +258,35 @@ class Settings(BaseSettings):
     camera_asd_enabled: bool = True
 
 
+def _resolve_worktree_parent_env(repo_root: Path) -> Path | None:
+    """When running inside a git worktree without its own `.env`, fall back to the main repo `.env`."""
+    git_marker = repo_root / ".git"
+    if not git_marker.is_file():
+        return None
+    try:
+        raw = git_marker.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw.startswith("gitdir:"):
+        return None
+    gitdir_str = raw.split(":", 1)[1].strip()
+    gitdir = Path(gitdir_str)
+    if not gitdir.is_absolute():
+        gitdir = (repo_root / gitdir).resolve()
+    # Typical git worktree layout: <main-repo>/.git/worktrees/<name>
+    if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
+        candidate = gitdir.parent.parent.parent / ".env"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def load_settings() -> Settings:
-    project_env = Path(__file__).resolve().parents[2] / ".env"
+    repo_root = Path(__file__).resolve().parents[2]
+    project_env = repo_root / ".env"
     if project_env.is_file():
         return Settings(_env_file=project_env)  # type: ignore[call-arg]
+    parent_env = _resolve_worktree_parent_env(repo_root)
+    if parent_env is not None:
+        return Settings(_env_file=parent_env)  # type: ignore[call-arg]
     return Settings()

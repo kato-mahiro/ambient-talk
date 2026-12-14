@@ -9,6 +9,7 @@ dependencies = [
     "aiomysql>=0.2.0",
     "aiortc",
     "cryptography>=44.0.0",
+    "google-genai>=3.9.0",
     "httpx>=0.28.0",
     "kokoro-onnx>=0.6.1",
     "mediapipe>=0.10.14,<0.11",

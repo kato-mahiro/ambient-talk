@@ -347,6 +347,59 @@ def compose_main_system_prompt(
     return "\n".join(parts).strip() + "\n"
 
 
+def compose_duplex_system_prompt(
+    *,
+    settings: Settings,
+    workspace_dir: Path,
+    work_dir: Path,
+    response_style: ResponseStyle,
+    project: ProjectConfig,
+) -> str:
+    """Compose the system instruction for the 2-tier Full-Duplex voice front-end."""
+    parts: list[str] = [load_prompt("duplex_main.md").rstrip()]
+
+    call_names = collect_agent_call_names(settings)
+    aliases_txt = "・".join(f"「{n}」" for n in call_names) if call_names else f"「{settings.agent_name}」"
+    wake_note = f"（呼び名: {settings.wake_word}）" if settings.wake_word.strip() else ""
+    parts.append(
+        "\n【エージェント設定】\n"
+        f"- 名前: {settings.agent_name}{wake_note}\n"
+        f"- 呼びかけ名: {aliases_txt} で呼ばれたら自分への呼びかけとして応答してください。"
+    )
+
+    if response_style.content:
+        parts.append(
+            f"\n【応答方針・喋り方（{response_style.source}）】\n"
+            "以下の口調・反応方針を参考にしてください"
+            "（ただし Full-Duplex 音声出力のため `<speak>` 等の XML タグやひらがな強制ルールは不要です）。\n"
+            f"{response_style.content}"
+        )
+
+    proj_lines = [
+        "\n【現在の作業フォルダ・プロジェクト設定】",
+        f"- 作業対象ディレクトリ: {work_dir}",
+        f"- 状態・共通メモワークスペース: {workspace_dir}",
+    ]
+    if project.test_command:
+        proj_lines.append(f"- プロジェクトのテストコマンド: `{project.test_command}`")
+    if project.lint_command:
+        proj_lines.append(f"- プロジェクトの lint コマンド: `{project.lint_command}`")
+    proj_lines.append(
+        "※コードの確認・調査・編集・コマンド実行は裏エージェント（dispatch_task）へこの作業対象ディレクトリ基準で依頼してください。"
+    )
+    parts.append("\n".join(proj_lines))
+
+    if project.project_policy:
+        parts.append(
+            f"\n【プロジェクト方針 (.ambient-talk/project.md)】\n{project.project_policy}"
+        )
+
+    if project.repo_doc_summary and work_dir.resolve() != workspace_dir.resolve():
+        parts.append(f"\n【プロジェクト概要メモ（抜粋）】\n{project.repo_doc_summary}")
+
+    return "\n".join(parts).strip() + "\n"
+
+
 def compose_subagent_extra_instructions(*, project: ProjectConfig) -> str:
     """Compose project policy guidance appended to the background sub-agent guard."""
     blocks: list[str] = []

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from typing import Any
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -134,26 +135,37 @@ class AmbientDebugApp(App[None]):
         reset_session: bool = False,
         mic_device: int | None = None,
         camera_index: int | None = None,
+        orchestrator: Any | None = None,
     ) -> None:
         super().__init__()
         self.settings = settings
         self._tick = 0
-        self.orchestrator = AmbientOrchestrator(
-            settings,
-            use_camera=use_camera,
-            use_mic=use_mic,
-            workspace_dir=workspace_dir,
-            work_dir=work_dir,
-            response_style=response_style,
-            project_config=project_config,
-            claude_session_id=claude_session_id,
-            reset_session=reset_session,
-            mic_device=mic_device,
-            camera_index=camera_index,
-            on_log=self._append_log_safe,
-            on_live_stt=self._update_live_stt_safe,
-            on_chat=self._on_chat_safe,
-        )
+        if orchestrator is not None:
+            self.orchestrator = orchestrator
+            attach = getattr(orchestrator, "attach_ui_callbacks", None)
+            if callable(attach):
+                attach(
+                    on_log=self._append_log_safe,
+                    on_live_stt=self._update_live_stt_safe,
+                    on_chat=self._on_chat_safe,
+                )
+        else:
+            self.orchestrator = AmbientOrchestrator(
+                settings,
+                use_camera=use_camera,
+                use_mic=use_mic,
+                workspace_dir=workspace_dir,
+                work_dir=work_dir,
+                response_style=response_style,
+                project_config=project_config,
+                claude_session_id=claude_session_id,
+                reset_session=reset_session,
+                mic_device=mic_device,
+                camera_index=camera_index,
+                on_log=self._append_log_safe,
+                on_live_stt=self._update_live_stt_safe,
+                on_chat=self._on_chat_safe,
+            )
 
     def compose(self) -> ComposeResult:
         yield Static("starting...", id="status-bar")
@@ -238,7 +250,8 @@ class AmbientDebugApp(App[None]):
             main_lbl = st.main_agent_label or self.orchestrator.main_model_label
             activity = f"{spin} MAIN:{main_lbl}生成中"
         elif st.tts_speaking:
-            activity = f"{spin} TTS:発話中"
+            spk_lbl = "LIVE" if getattr(self.orchestrator, "is_duplex", False) else "TTS"
+            activity = f"{spin} {spk_lbl}:発話中"
         elif running_sub > 0:
             activity = f"{spin} OPUS裏稼働x{running_sub}"
         else:
@@ -247,14 +260,22 @@ class AmbientDebugApp(App[None]):
         def _dot(ok: bool, name: str) -> str:
             return f"{'🟢' if ok else '⚪'}{name}"
 
-        conns = " ".join(
-            [
-                _dot(st.soniox_connected, "STT"),
-                _dot(st.camera_connected, "CAM"),
-                _dot(st.tts_connected, "TTS"),
-                _dot(st.mysql_connected, "DB"),
-            ]
-        )
+        if getattr(self.orchestrator, "is_duplex", False):
+            conns = " ".join(
+                [
+                    _dot(st.soniox_connected, "LIVE"),
+                    _dot(st.camera_connected, "CAM"),
+                ]
+            )
+        else:
+            conns = " ".join(
+                [
+                    _dot(st.soniox_connected, "STT"),
+                    _dot(st.camera_connected, "CAM"),
+                    _dot(st.tts_connected, "TTS"),
+                    _dot(st.mysql_connected, "DB"),
+                ]
+            )
         dir_lbl = st.work_dir_name or getattr(self.orchestrator, "work_dir_name", "")
         dir_part = f"  |  📁 {dir_lbl}" if dir_lbl else ""
         bar = f"{mode_str}  |  {activity}  |  {conns}{dir_part}"

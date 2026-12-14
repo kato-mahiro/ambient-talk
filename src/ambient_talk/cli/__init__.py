@@ -111,9 +111,24 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--session", type=str, default=None, help="Fixed Claude session UUID or display name to resume")
     run_p.add_argument("--new-session", action="store_true", help="Reset saved persistent Claude session and start a new one")
     run_p.add_argument("--face", action="store_true", help="Conversation face view (big animated eyes + chat transcript) instead of the debug TUI")
+    run_p.add_argument("--duplex", action="store_true", help="Experimental 2-tier Full-Duplex mode (Gemini Live API front-end + background sub-agents)")
+    run_p.add_argument("--duplex-model", type=str, default=None, metavar="MODEL", help="Override Gemini Live model ID for --duplex")
+    run_p.add_argument("--duplex-voice", type=str, default=None, metavar="VOICE", help="Override Gemini Live prebuilt voice name (e.g. Aoede, Kore, Puck)")
     run_p.add_argument("--phone", action="store_true", help="Start Tailscale HTTPS + WebRTC phone bridge with QR code (uses phone mic/speaker + mobile Face UI)")
     run_p.add_argument("--phone-port", type=int, default=None, metavar="PORT", help="Optional Tailscale Serve HTTPS port for --phone (default: auto free port starting at 8443)")
     run_p.add_argument("--workspace", type=str, default=None, help="State/memory home folder (default: ~/.ambient-talk)")
+
+    duplex_p = sub.add_parser(
+        "duplex",
+        help="Experimental 2-tier Full-Duplex mode (Gemini Live API + background sub-agents)",
+    )
+    _add_agent_args(duplex_p)
+    duplex_p.add_argument("--device", type=int, default=None, help="Audio input device index")
+    duplex_p.add_argument("--no-mic", action="store_true", help="Disable live mic input (manual text input only)")
+    duplex_p.add_argument("--face", action="store_true", help="Conversation face view instead of the debug TUI")
+    duplex_p.add_argument("--duplex-model", type=str, default=None, metavar="MODEL", help="Override Gemini Live model ID")
+    duplex_p.add_argument("--duplex-voice", type=str, default=None, metavar="VOICE", help="Override Gemini Live prebuilt voice name (e.g. Aoede, Kore, Puck)")
+    duplex_p.add_argument("--workspace", type=str, default=None, help="State/memory home folder (default: ~/.ambient-talk)")
 
     check_p = sub.add_parser("check", help="Run environment and API connectivity checks")
     _add_agent_args(check_p)
@@ -230,6 +245,7 @@ def resolve_cli_runtime(
     *,
     cwd: Path | None = None,
     validate_executables: bool = False,
+    check_main_executable: bool = True,
 ) -> tuple[Settings, Path, Path, ResponseStyle, ProjectConfig]:
     """Resolve work_dir, workspace_dir, response style, project config, and merged Settings."""
     work_dir = resolve_cli_work_dir(settings, args, cwd=cwd)
@@ -247,8 +263,63 @@ def resolve_cli_runtime(
         cli_trust_agent=bool(getattr(args, "trust_agent", False)),
     )
     if validate_executables:
-        validate_agent_executables(eff_settings)
+        validate_agent_executables(eff_settings, check_main=check_main_executable)
     return eff_settings, workspace_dir, work_dir, response_style, project_cfg
+
+
+def _run_duplex_tui(settings: Settings, args: argparse.Namespace) -> None:
+    try:
+        settings, workspace_dir, resolved_work_dir, response_style, project_cfg = (
+            resolve_cli_runtime(
+                settings,
+                args,
+                validate_executables=True,
+                check_main_executable=False,
+            )
+        )
+    except (AgentSelectionError, WorkDirError, ProjectConfigError) as exc:
+        print(f"エラー: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
+
+    api_key = (
+        settings.gemini_api_key.strip()
+        or os.environ.get("GEMINI_API_KEY", "").strip()
+        or os.environ.get("GOOGLE_API_KEY", "").strip()
+    )
+    if not api_key:
+        print(
+            "エラー: GEMINI_API_KEY が設定されていません。"
+            ".env に GEMINI_API_KEY=... を追加するか、環境変数で指定してください。",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+
+    from ..duplex import DuplexOrchestrator
+
+    orchestrator = DuplexOrchestrator(
+        settings,
+        use_mic=not args.no_mic,
+        workspace_dir=workspace_dir,
+        work_dir=resolved_work_dir,
+        response_style=response_style,
+        project_config=project_cfg,
+        mic_device=args.device,
+        gemini_model=getattr(args, "duplex_model", None),
+        gemini_voice=getattr(args, "duplex_voice", None),
+    )
+    app_cls = AmbientFaceApp if args.face else AmbientDebugApp
+    app = app_cls(
+        settings,
+        use_camera=False,
+        use_mic=not args.no_mic,
+        workspace_dir=workspace_dir,
+        work_dir=resolved_work_dir,
+        response_style=response_style,
+        project_config=project_cfg,
+        mic_device=args.device,
+        orchestrator=orchestrator,
+    )
+    app.run()
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -256,7 +327,14 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     settings = load_settings()
 
+    if args.command == "duplex":
+        _run_duplex_tui(settings, args)
+        return
+
     if args.command == "run":
+        if getattr(args, "duplex", False):
+            _run_duplex_tui(settings, args)
+            return
         try:
             settings, workspace_dir, resolved_work_dir, response_style, project_cfg = (
                 resolve_cli_runtime(settings, args, validate_executables=True)

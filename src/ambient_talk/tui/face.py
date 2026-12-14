@@ -268,12 +268,23 @@ class AmbientFaceApp(AmbientDebugApp):
         def dot(ok: bool, name: str) -> str:
             return f"[{'#3fb950' if ok else '#484f58'}]●[/]{name}"
 
-        conns = " ".join(
-            [dot(st.soniox_connected, "MIC"), dot(st.camera_connected, "CAM"), dot(st.tts_connected, "TTS"), dot(st.mysql_connected, "DB")]
-        )
+        is_duplex = bool(getattr(self.orchestrator, "is_duplex", False))
+        if is_duplex:
+            conns = " ".join([dot(st.soniox_connected, "LIVE"), dot(st.camera_connected, "CAM")])
+            io_label = "MODE:duplex"
+        else:
+            conns = " ".join(
+                [
+                    dot(st.soniox_connected, "MIC"),
+                    dot(st.camera_connected, "CAM"),
+                    dot(st.tts_connected, "TTS"),
+                    dot(st.mysql_connected, "DB"),
+                ]
+            )
+            stt_prov = (getattr(self.orchestrator.settings, "stt_provider", "soniox") or "soniox").strip().lower()
+            io_label = f"STT:{stt_prov}"
         from .. import __version__
 
-        stt_prov = (getattr(self.orchestrator.settings, "stt_provider", "soniox") or "soniox").strip().lower()
         main_lbl = (
             st.main_agent_label
             or getattr(self.orchestrator, "main_agent_label", "")
@@ -289,7 +300,7 @@ class AmbientFaceApp(AmbientDebugApp):
         dir_part = f"   DIR:{escape(dir_lbl)}" if dir_lbl else ""
         agent_title = self.orchestrator.settings.agent_name.strip() or "ambient-talk"
         self.query_one("#face-status", Static).update(
-            f"{escape(agent_title)} v{__version__}  {mode}   {conns}   STT:{stt_prov}   {escape(agent_info)}{dir_part}"
+            f"{escape(agent_title)} v{__version__}  {mode}   {conns}   {io_label}   {escape(agent_info)}{dir_part}"
         )
 
     def _render_live_stt(self, state: FaceState) -> None:

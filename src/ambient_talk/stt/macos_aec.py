@@ -203,6 +203,49 @@ class MacosAecDuplex:
         if ctx is not None and lib is not None:
             lib.vpio_clear_speaker(ctypes.c_void_p(ctx))
 
+    def speaker_queued_frames(self) -> int:
+        """Return the number of float32 frames currently queued for playback."""
+        ctx = self._ctx
+        lib = self._lib
+        if ctx is None or lib is None:
+            return 0
+        return int(lib.vpio_speaker_queued(ctypes.c_void_p(ctx)))
+
+    def write_speaker_float32(
+        self,
+        samples: np.ndarray,
+        samplerate: int,
+        *,
+        gain: float = 1.0,
+    ) -> int:
+        """Append mono float32 PCM directly to the VoiceProcessingIO playback ring buffer."""
+        ctx = self._ctx
+        lib = self._lib
+        if ctx is None or lib is None or samples.size == 0:
+            return 0
+        pcm = resample_float32_mono(samples, samplerate, self.sample_rate)
+        if pcm.size == 0:
+            return 0
+        if gain != 1.0:
+            pcm = np.clip(pcm * float(gain), -1.0, 1.0).astype(np.float32)
+        chunk = np.ascontiguousarray(pcm, dtype=np.float32)
+        c_ctx = ctypes.c_void_p(ctx)
+        pos = 0
+        total = chunk.size
+        while pos < total and self.is_running:
+            written = int(
+                lib.vpio_write_speaker(
+                    c_ctx,
+                    chunk[pos:].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    total - pos,
+                )
+            )
+            if written > 0:
+                pos += written
+                continue
+            time.sleep(0.005)
+        return pos
+
     def read_mic_float32(self, max_frames: int) -> np.ndarray:
         ctx = self._ctx
         lib = self._lib

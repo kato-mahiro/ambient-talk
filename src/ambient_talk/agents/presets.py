@@ -401,13 +401,14 @@ def validate_agent_executables(
     settings: Settings,
     *,
     which: Callable[[str], str | None] = shutil.which,
+    check_main: bool = True,
 ) -> None:
     """Ensure the executables required by the configured main/sub agents exist on PATH."""
     checked: set[tuple[str, str]] = set()
-    targets = (
-        ("メインエージェント", settings.main_backend, effective_acp_main_command(settings)),
-        ("裏エージェント", settings.sub_backend, effective_acp_sub_command(settings)),
-    )
+    targets: list[tuple[str, str, str]] = []
+    if check_main:
+        targets.append(("メインエージェント", settings.main_backend, effective_acp_main_command(settings)))
+    targets.append(("裏エージェント", settings.sub_backend, effective_acp_sub_command(settings)))
     for role_label, raw_backend, acp_cmd in targets:
         backend = (raw_backend or "claude").strip().lower()
         if backend == "claude":
