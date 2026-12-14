@@ -14,7 +14,7 @@
 | `runtime/` | 実行時オーケストレーション。`orchestrator.py`（全体ライフサイクル）、`speech_io.py`（STT / SLEEP 復帰）、`turn_handler.py`（発話処理・応答）、`barge_in.py`（割り込み停止・相槌除外・フィラー）、`approval.py`（音声/TUI 承認・自己改変確認）、`subagents.py`（裏タスク管理・重複抑止）、`report_arbiter.py`（完了報告タイミング調停） |
 | `stt/` | リアルタイム音声認識（`soniox.py`, `elevenlabs.py`）、影ローカル STT（`local_shadow.py`）、SLEEP 中の呼びかけ監視（`wake_monitor.py`） |
 | `tts/` | 音声合成・再生（`player.py`）、各バックエンド（`gateway.py`, `supertonic.py`, `kokoro.py`, `voicevox.py`）、自己発話エコー除去（`echo_guard.py`）、効果音（`sound_cues.py`） |
-| `perception/` | カメラ知覚。共通視覚シーンコンテキスト（`scene.py`）、顔 ID・視線・口（`face.py`）、軽量姿勢推定（`pose.py`）、LR-ASD ONNX（`asd.py`）、顔登録（`registry.py`）、カメラワーカー（`camera_worker.py`）、モデル自動 DL・スマホ向けアセットキャッシュ（`models.py`） |
+| `perception/` | カメラ知覚。共通視覚シーンコンテキスト（`scene.py`）、顔 ID・視線・口（`face.py`）、LR-ASD ONNX（`asd.py`）、顔登録（`registry.py`）、カメラワーカー（`camera_worker.py`）、モデル自動 DL・スマホ向けアセットキャッシュ（`models.py`） |
 | `storage/` | MySQL 8 発話ログ永続化（`mysql_store.py`、スキーマは `sql/init.sql`） |
 | `tui/` | デバッグ監視 TUI（`app.py`）と会話用表情画面（`face.py`, `face_art.py`） |
 | `phone/` | スマホ接続ブリッジ（`--phone`）。Tailscale HTTPS & QR 表示（`tailscale.py`）、WebRTC 双方向音声（`audio.py`）、モバイル Face Web UI・WebSocket サーバー（`server.py`, `static/index.html`）、ヘッドレスランナー（`runner.py`） |

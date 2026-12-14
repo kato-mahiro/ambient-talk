@@ -20,9 +20,11 @@ from .face_art import (
     STATE_COLORS,
     ChatMessage,
     FaceState,
+    SizeProfile,
     append_chat,
     face_frame,
-    SizeProfile,
+    format_face_vision_bar,
+    format_face_vision_lines,
     owner_eye_contact,
     select_size_profile,
     speaker_color,
@@ -86,6 +88,13 @@ class AmbientFaceApp(AmbientDebugApp):
         color: #39c5cf;
         background: #0b0e14;
     }
+    #vision-bar {
+        display: none;
+        height: 1;
+        padding: 0 2;
+        color: #8b949e;
+        background: #11151c;
+    }
     #chat {
         height: 1fr;
         padding: 0 2;
@@ -96,10 +105,12 @@ class AmbientFaceApp(AmbientDebugApp):
     /* ---- size profiles (class set on Screen by _apply_size_profile) ---- */
     .size-medium #face-row { height: 12; }
     .size-medium #face-left, .size-medium #face-right { display: none; }
+    .size-medium #vision-bar { display: block; }
     .size-small #face-row, .size-tiny #face-row { height: 6; }
     .size-tiny #face-row { height: 5; }
     .size-small #face-left, .size-small #face-right,
     .size-tiny #face-left, .size-tiny #face-right { display: none; }
+    .size-small #vision-bar, .size-tiny #vision-bar { display: block; padding: 0 1; }
     .size-small #face, .size-tiny #face { border: none; }
     .size-small #live-stt, .size-tiny #live-stt { display: none; }
     .size-small #chat, .size-tiny #chat { padding: 0 1; border-top: none; }
@@ -147,6 +158,7 @@ class AmbientFaceApp(AmbientDebugApp):
             yield Static("", id="face-left")
             yield Static("", id="face")
             yield Static("", id="face-right")
+        yield Static("", id="vision-bar")
         yield Static("", id="live-stt")
         with VerticalScroll(id="chat"):
             yield Static("[#6e7681](会話はここに表示されます)[/]", id="chat-body")
@@ -186,6 +198,7 @@ class AmbientFaceApp(AmbientDebugApp):
             contact = owner_eye_contact(st.faces)
             self._render_face(state, tick, contact, len(running))
             self._render_side_panels(st, state, tick, contact, running)
+            self._render_vision_bar(st)
             self._render_face_status(st, state)
             self._render_approval_bar(st)
             self._render_live_stt(state)
@@ -217,19 +230,11 @@ class AmbientFaceApp(AmbientDebugApp):
     def _render_side_panels(self, st, state: FaceState, tick: int, contact: bool, running) -> None:  # type: ignore[no-untyped-def]
         if not self._profile.side_panels:
             return
-        left: list[str] = []
-        if st.camera_connected:
-            if not st.faces:
-                left.append("[#6e7681]👤 だれもいない[/]")
-            for f in st.faces[:4]:
-                name = f.get("display_name") or ("オーナー" if f.get("is_owner_face") else f["face_id"])
-                gaze = "[#39c5cf]👀 目が合ってる[/]" if f.get("looking_at_cam") else "[#6e7681]· よそ見[/]"
-                talk = " [#ff7eb6]🗣[/]" if f.get("mouth_moving") else ""
-                left.append(f"{escape(str(name))}{talk}\n  {gaze}")
-        else:
-            left.append("[#6e7681]📷 カメラ OFF[/]")
-        if contact and state not in (FaceState.SLEEP,):
-            left.append("\n[#39c5cf]あなたを見てるよ[/]")
+        left = format_face_vision_lines(
+            st.faces,
+            camera_connected=st.camera_connected,
+            escape_fn=escape,
+        )
         self.query_one("#face-left", Static).update("\n".join(left))
 
         right: list[str] = []
@@ -242,6 +247,16 @@ class AmbientFaceApp(AmbientDebugApp):
         elif st.pending_reports:
             right.append(f"[#d2a8ff]📨 未報告 {st.pending_reports} 件[/]")
         self.query_one("#face-right", Static).update("\n".join(right))
+
+    def _render_vision_bar(self, st) -> None:  # type: ignore[no-untyped-def]
+        if self._profile.side_panels:
+            return
+        bar = format_face_vision_bar(
+            st.faces,
+            camera_connected=st.camera_connected,
+            escape_fn=escape,
+        )
+        self.query_one("#vision-bar", Static).update(bar)
 
     def _render_face_status(self, st, state: FaceState) -> None:  # type: ignore[no-untyped-def]
         if st.mode == "ACTIVE":

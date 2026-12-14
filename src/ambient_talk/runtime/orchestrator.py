@@ -624,13 +624,10 @@ class AmbientOrchestrator(
                     asd_window_sec=self.settings.asd_window_sec,
                     mouth_delta_threshold=self.settings.mouth_delta_threshold,
                     max_unpinned=self.settings.max_unpinned_identities,
-                    pose_enabled=bool(getattr(self.settings, "camera_pose_enabled", True)),
                     asd_enabled=bool(getattr(self.settings, "camera_asd_enabled", True)),
                 )
                 self.camera.start()
                 cam_feats = ["Face"]
-                if getattr(self.camera, "_pose", None) is not None:
-                    cam_feats.append("Pose-Lite")
                 if getattr(self.camera, "_asd", None) is not None:
                     cam_feats.append("LR-ASD")
                 self._log(

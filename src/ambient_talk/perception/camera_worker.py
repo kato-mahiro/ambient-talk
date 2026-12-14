@@ -1,11 +1,12 @@
-"""Background camera worker: MediaPipe face/gaze + MobileFaceNet ID + LR-ASD ONNX speaking detection."""
+"""Background camera worker: MediaPipe face/gaze + MobileFaceNet ID + optional LR-ASD ONNX."""
 
 from __future__ import annotations
 
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 import cv2
@@ -14,25 +15,23 @@ import numpy as np
 from .asd import LrAsdEngine, SpeakingHoldTracker, extract_mouth_crop_112
 from .face import FaceObservation, FacePerceptor
 from .models import MODELS_DIR
-from .pose import PoseObservation, PosePerceptor
 from .registry import EmbeddingRegistry
 from .scene import (
     PersonVisualState,
     VisualScene,
-    classify_distance_trend,
     classify_face_facing,
     classify_position,
 )
 
 
 class CameraWorker:
-    """Runs FacePerceptor + LR-ASD ONNX in background threads and exposes face facts for Jev/TUI."""
+    """Runs FacePerceptor (+ optional LR-ASD ONNX) in background threads for soft LLM visual context."""
 
     def __init__(
         self,
         *,
         camera_index: int = 0,
-        fps: float = 15.0,
+        fps: float = 12.0,
         data_dir: Path = Path("data"),
         models_dir: Path = MODELS_DIR,
         match_threshold: float = 0.38,
@@ -42,14 +41,12 @@ class CameraWorker:
         asd_eval_interval: float = 0.20,
         mouth_delta_threshold: float = 0.06,
         max_unpinned: int = 50,
-        pose_enabled: bool = True,
         asd_enabled: bool = True,
     ) -> None:
         self.camera_index = camera_index
         self.fps = fps
         self._asd_window_sec = asd_window_sec
         self._asd_eval_interval = asd_eval_interval
-        self._asd_enabled = asd_enabled
 
         self.registry = EmbeddingRegistry(
             kind="face",
@@ -62,12 +59,6 @@ class CameraWorker:
             models_dir=models_dir,
             mouth_delta_threshold=mouth_delta_threshold,
         )
-        self._pose: PosePerceptor | None = None
-        if pose_enabled:
-            try:
-                self._pose = PosePerceptor(models_dir=models_dir, max_poses=3)
-            except Exception:
-                self._pose = None
         self._asd = LrAsdEngine(models_dir=models_dir, intra_op_threads=2) if asd_enabled else None
         self._asd_tracker = SpeakingHoldTracker(
             threshold=asd_threshold,
@@ -78,8 +69,6 @@ class CameraWorker:
         self._cap = cv2.VideoCapture(camera_index)
         if not self._cap.isOpened():
             self._perceptor.close()
-            if self._pose is not None:
-                self._pose.close()
             raise RuntimeError(f"カメラ /dev/video{camera_index} を開けませんでした。")
         self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
@@ -89,17 +78,13 @@ class CameraWorker:
         self._latest_frame: np.ndarray | None = None
         self._frame_width: int = 640
         self._latest_obs: list[FaceObservation] = []
-        self._latest_poses: list[PoseObservation] = []
         self._latest_infer_ms: float = 0.0
         self._latest_asd_ms: float = 0.0
         self._visible_fids: list[str] = []
         self._last_audio_ts: float = 0.0
         self._latest_audio_rms: float = 0.0
         self._last_person_seen_ts: float = 0.0
-        self._last_pose_ts: float = 0.0
-        # Keep (monotonic_ts, list[FaceObservation]) for the last ~6 seconds
         self._history: deque[tuple[float, list[FaceObservation]]] = deque(maxlen=90)
-        self._pose_history: deque[tuple[float, list[PoseObservation]]] = deque(maxlen=30)
         self._stop_event = threading.Event()
         self._capture_thread = threading.Thread(target=self._capture_loop, name="cam-cap", daemon=True)
         self._infer_thread = threading.Thread(target=self._infer_loop, name="cam-face", daemon=True)
@@ -119,8 +104,6 @@ class CameraWorker:
             self._asd_thread.join(timeout=1.5)
         self._cap.release()
         self._perceptor.close()
-        if self._pose is not None:
-            self._pose.close()
 
     def feed_audio_pcm(self, pcm_bytes: bytes, end_ts: float | None = None) -> None:
         """Feed 16 kHz mono int16 PCM bytes from the shared mic stream into LR-ASD."""
@@ -131,7 +114,6 @@ class CameraWorker:
         self._asd.append_audio(pcm, end_ts=ts)
         self._last_audio_ts = ts
         rms = float(np.sqrt(np.mean((pcm.astype(np.float32) / 32768.0) ** 2)))
-        # Exponentially smoothed RMS so brief word gaps don't prematurely gate LR-ASD
         self._latest_audio_rms = max(rms, self._latest_audio_rms * 0.85)
 
     def _capture_loop(self) -> None:
@@ -155,13 +137,6 @@ class CameraWorker:
 
             now = time.monotonic()
             obs = self._perceptor.analyze_frame(frame, auto_register=True)
-            poses: list[PoseObservation] | None = None
-            if self._pose is not None and (now - self._last_pose_ts) >= 0.30:
-                try:
-                    poses = self._pose.process_frame(frame, timestamp_ms=int(now * 1000))
-                    self._last_pose_ts = now
-                except Exception:
-                    poses = None
             infer_ms = (time.perf_counter() - t0) * 1000
 
             fids_now: list[str] = []
@@ -175,8 +150,7 @@ class CameraWorker:
                 if has_audio:
                     is_spk, _, _, asd_score = self._asd_tracker.status(o.face_id, now=now)
                     o.mouth_moving = is_spk
-                    if asd_score is not None:
-                        o.mouth_score = asd_score
+                    o.asd_score = asd_score
 
             frame_w = int(frame.shape[1]) if frame.ndim >= 2 and frame.shape[1] > 0 else 640
             with self._lock:
@@ -185,10 +159,7 @@ class CameraWorker:
                 self._latest_infer_ms = infer_ms
                 self._visible_fids = fids_now
                 self._history.append((now, obs))
-                if poses is not None:
-                    self._latest_poses = poses
-                    self._pose_history.append((now, poses))
-                if obs or (poses is not None and poses):
+                if obs:
                     self._last_person_seen_ts = now
 
             sleep_sec = interval - (time.perf_counter() - t0)
@@ -211,7 +182,6 @@ class CameraWorker:
                     self._asd_tracker.update(ev.scores)
                 self._latest_asd_ms = ev.infer_ms
             elif fids and has_recent_audio:
-                # Dead silence: decay tracker without burning CPU on ONNX inference
                 self._asd_tracker.update({fid: -2.0 for fid in fids}, now=now)
             elapsed = time.perf_counter() - t0
             self._stop_event.wait(max(0.02, self._asd_eval_interval - elapsed))
@@ -254,68 +224,125 @@ class CameraWorker:
         *,
         live_speaking: bool = False,
     ) -> VisualScene:
-        """Build a unified VisualScene combining recent face + pose observations."""
+        """Build a multi-frame smoothed face + mouth VisualScene with certainty scores."""
         now = time.monotonic()
-        cutoff = now - window_sec
+        # Short presence window (<= 0.6s) decides who is currently in frame (no stale afterimages),
+        # while smooth_window (<= 0.9s, ~8-11 frames at 12 FPS) averages pose/gaze/presence stability.
+        presence_cutoff = now - min(0.6, max(0.25, window_sec))
+        smooth_window = min(0.9, max(0.4, window_sec))
+        smooth_cutoff = now - smooth_window
+        mouth_cutoff = now - window_sec
         with self._lock:
-            recent_faces = [obs_list for ts, obs_list in self._history if ts >= cutoff]
-            recent_poses = [p_list for ts, p_list in self._pose_history if ts >= cutoff]
+            presence_frames = [obs_list for ts, obs_list in self._history if ts >= presence_cutoff]
+            smooth_frames = [obs_list for ts, obs_list in self._history if ts >= smooth_cutoff]
+            mouth_frames = [obs_list for ts, obs_list in self._history if ts >= mouth_cutoff]
             frame_w = max(1, self._frame_width)
             last_seen = self._last_person_seen_ts
 
-        # Aggregate face tracks over window_sec
-        face_stats: dict[str, dict[str, Any]] = {}
-        for obs_list in recent_faces:
-            for obs in obs_list:
-                key = obs.face_id
-                bx, _by, bw, _bh = obs.bbox
-                x_norm = max(0.0, min(1.0, (bx + bw * 0.5) / frame_w)) if bw > 0 else 0.5
-                size_norm = (bw / frame_w) if bw > 0 else 0.0
-                cur = face_stats.get(key)
-                if cur is None:
-                    face_stats[key] = {
-                        "face_id": obs.face_id,
-                        "is_owner_face": obs.is_owner_face,
-                        "display_name": obs.display_name,
-                        "frames": 1,
-                        "cam_frames": 1 if obs.looking_at_cam else 0,
-                        "mouth_frames": 1 if obs.mouth_moving else 0,
-                        "distance": obs.distance,
-                        "x_norm": x_norm,
-                        "first_size": size_norm,
-                        "last_size": size_norm,
-                        "yaw_deg": obs.yaw_deg,
-                        "pitch_deg": obs.pitch_deg,
-                    }
-                else:
-                    cur["frames"] += 1
-                    if obs.looking_at_cam:
-                        cur["cam_frames"] += 1
-                    if obs.mouth_moving:
-                        cur["mouth_frames"] += 1
-                    cur["distance"] = obs.distance
-                    cur["x_norm"] = x_norm
-                    cur["last_size"] = size_norm
-                    cur["yaw_deg"] = obs.yaw_deg
-                    cur["pitch_deg"] = obs.pitch_deg
-
-        # Pick the latest non-empty pose list inside the window
-        latest_poses: list[PoseObservation] = []
-        for p_list in reversed(recent_poses):
-            if p_list:
-                latest_poses = p_list
+        # Pick the latest non-empty frame inside the short presence window so moving faces
+        # never split into duplicate entries.
+        latest_present: list[FaceObservation] = []
+        for obs_list in reversed(presence_frames):
+            if obs_list:
+                latest_present = obs_list
                 break
 
-        use_asd = self._asd is not None and self._last_audio_ts > 0.0 and (now - self._last_audio_ts) <= 3.0
-        used_pose_indices: set[int] = set()
-        people: list[PersonVisualState] = []
+        def _obs_x_norm(obs: FaceObservation) -> float:
+            x1, _y1, x2, _y2 = obs.bbox
+            bw = max(0, x2 - x1)
+            return max(0.0, min(1.0, ((x1 + x2) * 0.5) / frame_w)) if bw > 0 else 0.5
 
-        for cur in face_stats.values():
-            fid = cur["face_id"]
-            frames = cur["frames"]
-            cam_ratio = cur["cam_frames"] / frames
+        def _obs_key(obs: FaceObservation) -> str | None:
+            if obs.track_id is not None:
+                return f"t:{obs.track_id}"
+            if obs.face_id not in ("face_unknown", "face_pending"):
+                return f"id:{obs.face_id}"
+            return None
+
+        # Assign each currently present face a stable bucket so we can aggregate its recent frames
+        ordered_present = sorted(latest_present, key=_obs_x_norm)
+        buckets: list[tuple[str | None, float, FaceObservation]] = [
+            (_obs_key(o), _obs_x_norm(o), o) for o in ordered_present
+        ]
+
+        def _collect_samples(frames: list[list[FaceObservation]]) -> list[list[FaceObservation]]:
+            per_bucket: list[list[FaceObservation]] = [[] for _ in buckets]
+            for obs_list in frames:
+                used_idx: set[int] = set()
+                for obs in obs_list:
+                    okey = _obs_key(obs)
+                    ox = _obs_x_norm(obs)
+                    matched: int | None = None
+                    if okey is not None:
+                        for bi, (bkey, _bx, _bo) in enumerate(buckets):
+                            if bi not in used_idx and bkey == okey:
+                                matched = bi
+                                break
+                    if matched is None:
+                        best_d = 0.14
+                        for bi, (_bkey, bx, _bo) in enumerate(buckets):
+                            if bi in used_idx:
+                                continue
+                            d = abs(ox - bx)
+                            if d < best_d:
+                                best_d = d
+                                matched = bi
+                    if matched is not None:
+                        used_idx.add(matched)
+                        per_bucket[matched].append(obs)
+            return per_bucket
+
+        smooth_samples_by_face = _collect_samples(smooth_frames)
+        mouth_samples_by_face = _collect_samples(mouth_frames)
+        total_smooth_frames = max(1, len(smooth_frames))
+
+        use_asd = self._asd is not None and self._last_audio_ts > 0.0 and (now - self._last_audio_ts) <= 3.0
+        people: list[PersonVisualState] = []
+        anon_idx = 0
+        for idx, (_bkey, _bx, latest_obs) in enumerate(buckets):
+            samples = smooth_samples_by_face[idx] or [latest_obs]
+            m_samples = mouth_samples_by_face[idx] or samples
+
+            # Presence certainty: fraction of recent frames where this face was detected
+            presence_conf = min(1.0, len(samples) / total_smooth_frames)
+
+            # Identity majority vote over recent frames (preferring known IDs over pending/unknown)
+            known_samples = [s for s in samples if s.face_id not in ("face_unknown", "face_pending")]
+            if known_samples:
+                fid = Counter(s.face_id for s in known_samples).most_common(1)[0][0]
+                matched_id_samples = [s for s in known_samples if s.face_id == fid]
+                is_owner = any(s.is_owner_face for s in matched_id_samples)
+                display_name = next((s.display_name for s in reversed(matched_id_samples) if s.display_name), None)
+                id_conf = sum(s.confidence for s in matched_id_samples) / len(matched_id_samples)
+                person_id = fid
+            else:
+                fid = latest_obs.face_id
+                is_owner = False
+                display_name = None
+                id_conf = latest_obs.confidence if latest_obs.confidence > 0 else None
+                anon_idx += 1
+                person_id = f"face_{anon_idx}"
+
+            # Median smoothing for position & head angles (immune to 1-frame spikes)
+            x_norm = float(median([_obs_x_norm(s) for s in samples]))
+            yaw_deg = round(float(median([s.yaw_deg for s in samples])), 1)
+            pitch_deg = round(float(median([s.pitch_deg for s in samples])), 1)
+            distance = Counter(s.distance for s in samples).most_common(1)[0][0]
+
+            # Smoothed gaze ratio (0..1)
+            gaze_ratio = sum(1 for s in samples if s.looking_at_cam) / len(samples)
+            looking_at_cam = gaze_ratio >= 0.5
+
+            # Mouth motion ratio + LR-ASD averaged score
+            mouth_ratio_samples = m_samples if not live_speaking else samples
+            mouth_ratio = sum(1 for s in mouth_ratio_samples if s.mouth_moving) / max(1, len(mouth_ratio_samples))
             if use_asd:
-                is_live_spk, _, _, asd_score = self._asd_tracker.status(fid, now=now)
+                is_live_spk, _, _, tracker_asd = self._asd_tracker.status(fid, now=now)
+                asd_vals = [s.asd_score for s in samples if s.asd_score is not None]
+                if asd_vals:
+                    asd_score: float | None = sum(asd_vals) / len(asd_vals)
+                else:
+                    asd_score = tracker_asd
                 mouth_moving = (
                     is_live_spk
                     if live_speaking
@@ -323,66 +350,33 @@ class CameraWorker:
                 )
             else:
                 asd_score = None
-                mouth_moving = cur["mouth_frames"] >= 2
+                mouth_hits = sum(1 for s in mouth_ratio_samples if s.mouth_moving)
+                mouth_moving = (
+                    mouth_ratio_samples[-1].mouth_moving
+                    if len(mouth_ratio_samples) == 1
+                    else (mouth_hits >= 2 and mouth_ratio >= 0.35)
+                )
 
-            # Match closest pose horizontally to enrich body_facing / posture / gesture
-            matched_pose: PoseObservation | None = None
-            best_dx = 0.24
-            best_idx = -1
-            for idx, pose in enumerate(latest_poses):
-                if idx in used_pose_indices:
-                    continue
-                dx = abs(pose.x_norm - cur["x_norm"])
-                if dx < best_dx:
-                    best_dx = dx
-                    best_idx = idx
-                    matched_pose = pose
-            if best_idx >= 0:
-                used_pose_indices.add(best_idx)
-
-            yaw = float(cur["yaw_deg"])
-            pitch = float(cur["pitch_deg"])
             people.append(
                 PersonVisualState(
-                    id=fid,
-                    is_owner=bool(cur["is_owner_face"]),
-                    display_name=cur["display_name"],
-                    position=classify_position(cur["x_norm"]),
-                    x_norm=cur["x_norm"],
-                    distance=cur["distance"],
-                    distance_trend=classify_distance_trend(cur["first_size"], cur["last_size"]),
-                    face_facing=classify_face_facing(yaw, pitch),
-                    body_facing=matched_pose.body_facing if matched_pose else "unknown",
-                    looking_at_cam=cur["cam_frames"] >= 2 and cam_ratio >= 0.30,
+                    id=person_id,
+                    is_owner=is_owner,
+                    display_name=display_name,
+                    position=classify_position(x_norm),
+                    x_norm=x_norm,
+                    distance=distance,
+                    face_facing=classify_face_facing(yaw_deg, pitch_deg),
+                    looking_at_cam=looking_at_cam,
                     mouth_moving=mouth_moving,
                     asd_score=round(asd_score, 2) if asd_score is not None else None,
-                    posture=matched_pose.posture if matched_pose else "unknown",
-                    gesture=matched_pose.gesture if matched_pose else "none",
-                    yaw_deg=yaw,
-                    pitch_deg=pitch,
+                    yaw_deg=yaw_deg,
+                    pitch_deg=pitch_deg,
+                    presence_conf=round(presence_conf, 2),
+                    id_conf=round(id_conf, 2) if id_conf is not None else None,
+                    gaze_ratio=round(gaze_ratio, 2),
+                    mouth_ratio=round(mouth_ratio, 2),
                 )
             )
-
-        # Include unmatched poses (e.g. person turned away from camera or out of face range)
-        extra_idx = 1
-        for idx, pose in enumerate(latest_poses):
-            if idx in used_pose_indices:
-                continue
-            people.append(
-                PersonVisualState(
-                    id=f"person_{extra_idx}",
-                    position=pose.position,
-                    x_norm=pose.x_norm,
-                    distance=pose.distance,
-                    body_facing=pose.body_facing,
-                    face_facing="away" if pose.body_facing == "back" else "unknown",
-                    looking_at_cam=False,
-                    mouth_moving=False,
-                    posture=pose.posture,
-                    gesture=pose.gesture,
-                )
-            )
-            extra_idx += 1
 
         sec_since: float | None = None
         if people:

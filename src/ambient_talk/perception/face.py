@@ -52,10 +52,12 @@ class FaceObservation:
     eye_gaze_dev: float
     mouth_score: float
     mouth_delta: float = 0.0
+    asd_score: float | None = None
     bbox: tuple[int, int, int, int] = (0, 0, 0, 0)
     mouth_center: tuple[float, float] | None = None
     is_new: bool = False
     display_name: str | None = None
+    track_id: int | None = None
 
     def to_fact_dict(self) -> dict[str, Any]:
         return {
@@ -78,6 +80,7 @@ class _PendingFace:
 
 @dataclass
 class _FaceTrack:
+    track_id: int
     cx: float
     cy: float
     face_id: str
@@ -87,6 +90,8 @@ class _FaceTrack:
     last_embed_at: float
     last_seen_at: float
     mouth_hist: deque[float] = field(default_factory=lambda: deque(maxlen=6))
+    id_votes: deque[tuple[str, bool, float, str | None]] = field(default_factory=lambda: deque(maxlen=5))
+    unknown_streak: int = 0
 
 
 def _extract_5_landmarks(landmarks: Any, width: int, height: int) -> np.ndarray:
@@ -222,6 +227,7 @@ class FacePerceptor:
         self.mouth_delta_threshold = mouth_delta_threshold
         self._pending: list[_PendingFace] = []
         self._tracks: list[_FaceTrack] = []
+        self._next_track_id: int = 1
         self._start_ts = time.monotonic()
         self._last_ts_ms = -1
 
@@ -332,9 +338,13 @@ class FacePerceptor:
             if track is not None and id(track) in used_tracks:
                 track = None
 
+            unknown_reembed_sec = min(0.35, self.reembed_interval_sec)
             need_embed = (
                 track is None
-                or track.face_id in ("face_pending", "face_unknown")
+                or (
+                    track.face_id in ("face_pending", "face_unknown")
+                    and (now - track.last_embed_at) >= unknown_reembed_sec
+                )
                 or (now - track.last_embed_at) >= self.reembed_interval_sec
             )
 
@@ -375,6 +385,7 @@ class FacePerceptor:
 
                 if track is None:
                     track = _FaceTrack(
+                        track_id=self._next_track_id,
                         cx=cx,
                         cy=cy,
                         face_id=face_id,
@@ -384,15 +395,15 @@ class FacePerceptor:
                         last_embed_at=now,
                         last_seen_at=now,
                     )
+                    self._next_track_id += 1
+                    if face_id not in ("face_unknown", "face_pending"):
+                        track.id_votes.append((face_id, is_owner, confidence, display_name))
                     self._tracks.append(track)
                 else:
                     track.cx, track.cy = cx, cy
-                    track.face_id = face_id
-                    track.is_owner = is_owner
-                    track.confidence = confidence
-                    track.display_name = display_name
                     track.last_embed_at = now
                     track.last_seen_at = now
+                    self._update_track_identity(track, face_id, is_owner, confidence, display_name)
             else:
                 assert track is not None
                 track.cx, track.cy = cx, cy
@@ -432,10 +443,66 @@ class FacePerceptor:
                     mouth_center=mouth_center,
                     is_new=is_new,
                     display_name=track.display_name,
+                    track_id=track.track_id,
                 )
             )
 
         return observations
+
+    @staticmethod
+    def _update_track_identity(
+        track: _FaceTrack,
+        face_id: str,
+        is_owner: bool,
+        confidence: float,
+        display_name: str | None,
+    ) -> None:
+        """Stabilize per-track face identity with hysteresis and recent vote majority."""
+        new_is_known = face_id not in ("face_unknown", "face_pending")
+        cur_is_known = track.face_id not in ("face_unknown", "face_pending")
+
+        if not new_is_known:
+            track.unknown_streak += 1
+            if cur_is_known and track.unknown_streak < 3:
+                # Hold prior known ID across brief angle/lighting glitches while gently lowering confidence
+                track.confidence = round(max(0.1, track.confidence * 0.85), 3)
+                return
+            track.face_id = face_id
+            track.is_owner = False
+            track.confidence = round(float(confidence), 3)
+            track.display_name = None
+            track.id_votes.clear()
+            return
+
+        track.unknown_streak = 0
+        track.id_votes.append((face_id, is_owner, float(confidence), display_name))
+
+        if not cur_is_known:
+            # Fast lock-on from unknown/pending to a recognized face
+            track.face_id = face_id
+            track.is_owner = is_owner
+            track.confidence = round(float(confidence), 3)
+            track.display_name = display_name
+            return
+
+        # Pick the majority-voted (confidence-weighted) known ID in recent re-embeds
+        scores_by_id: dict[str, float] = {}
+        meta_by_id: dict[str, tuple[bool, str | None, list[float]]] = {}
+        for vid, v_owner, v_conf, v_disp in track.id_votes:
+            scores_by_id[vid] = scores_by_id.get(vid, 0.0) + max(0.1, v_conf)
+            if vid not in meta_by_id:
+                meta_by_id[vid] = (v_owner, v_disp, [v_conf])
+            else:
+                prev_o, prev_d, confs = meta_by_id[vid]
+                confs.append(v_conf)
+                meta_by_id[vid] = (prev_o or v_owner, v_disp or prev_d, confs)
+
+        best_id = max(scores_by_id, key=lambda k: scores_by_id[k])
+        best_owner, best_disp, best_confs = meta_by_id[best_id]
+        track.face_id = best_id
+        track.is_owner = best_owner
+        track.display_name = best_disp
+        track.confidence = round(sum(best_confs) / len(best_confs), 3)
 
     def _track_pending_and_maybe_register(
         self,

@@ -240,7 +240,6 @@ class Settings(BaseSettings):
     max_unpinned_identities: int = 50
     camera_index: int = 0
     camera_fps: float = 12.0
-    camera_pose_enabled: bool = True
     camera_asd_enabled: bool = True
 
 

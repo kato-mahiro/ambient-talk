@@ -97,6 +97,108 @@ def owner_eye_contact(faces: list[dict[str, Any]]) -> bool:
     return any(f.get("looking_at_cam") for f in faces)
 
 
+_FACE_FACING_SHORT = {
+    "front": "正面",
+    "left": "左",
+    "right": "右",
+    "up": "上",
+    "down": "下",
+}
+
+
+def _face_id_label(face: dict[str, Any]) -> str:
+    fid = str(face.get("face_id") or face.get("id") or "face")
+    disp = face.get("display_name")
+    if disp:
+        return f"{fid}({disp})"
+    if face.get("is_owner_face") or face.get("is_owner"):
+        return f"{fid}(OWNER)"
+    return fid
+
+
+def format_face_vision_lines(
+    faces: list[dict[str, Any]],
+    *,
+    camera_connected: bool,
+    escape_fn: Any = None,
+) -> list[str]:
+    """Rich-markup multi-line summary of detected faces (ID, gaze, mouth motion) for `--face` side panel."""
+    esc = escape_fn if callable(escape_fn) else (lambda s: s)
+    if not camera_connected:
+        return ["[#6e7681]📷 カメラ OFF[/]"]
+    if not faces:
+        return ["[#6e7681]👁 顔なし (0人)[/]"]
+
+    lines: list[str] = [f"[#8b949e]👁 顔検出 {len(faces)}人[/]"]
+    for f in faces[:4]:
+        label = esc(_face_id_label(f))
+        facing_raw = str(f.get("face_facing") or "")
+        facing_ja = _FACE_FACING_SHORT.get(facing_raw, "")
+        facing_tag = f"({facing_ja})" if facing_ja else ""
+        g_ratio = f.get("gaze_ratio")
+        g_pct = f"{round(float(g_ratio) * 100)}%" if g_ratio is not None else ""
+        gaze = (
+            f"[#39c5cf]👀注視{g_pct}{facing_tag}[/]"
+            if f.get("looking_at_cam")
+            else f"[#8b949e]·よそ見{g_pct}{facing_tag}[/]"
+        )
+        m_ratio = f.get("mouth_ratio")
+        m_pct = f"({round(float(m_ratio) * 100)}%)" if (m_ratio is not None and f.get("mouth_moving")) else ""
+        mouth = f"[#ff7eb6]🗣口:動{m_pct}[/]" if f.get("mouth_moving") else "[#6e7681]🤐口:静[/]"
+        meta_parts: list[str] = []
+        if f.get("presence_conf") is not None:
+            meta_parts.append(f"安定{round(float(f['presence_conf']) * 100)}%")
+        if f.get("yaw_deg") is not None:
+            meta_parts.append(f"yaw={float(f['yaw_deg']):+.0f}°")
+        if f.get("asd_score") is not None:
+            meta_parts.append(f"asd={float(f['asd_score']):+.2f}")
+        if f.get("distance"):
+            meta_parts.append(str(f["distance"]))
+        lines.append(f"[#e6edf3]{label}[/]")
+        lines.append(f"  {gaze} {mouth}")
+        if meta_parts:
+            lines.append(f"  [#6e7681]{esc(' '.join(meta_parts))}[/]")
+    return lines
+
+
+def format_face_vision_bar(
+    faces: list[dict[str, Any]],
+    *,
+    camera_connected: bool,
+    escape_fn: Any = None,
+) -> str:
+    """Single-line Rich-markup bar of detected faces (ID, gaze, mouth motion) for compact `--face` layouts."""
+    esc = escape_fn if callable(escape_fn) else (lambda s: s)
+    if not camera_connected:
+        return "[#6e7681]📷 カメラ OFF[/]"
+    if not faces:
+        return "[#6e7681]👁 顔なし (0人)[/]"
+
+    chunks: list[str] = []
+    for f in faces[:3]:
+        label = esc(_face_id_label(f))
+        facing_ja = _FACE_FACING_SHORT.get(str(f.get("face_facing") or ""), "")
+        facing_tag = f"({facing_ja})" if facing_ja else ""
+        g_ratio = f.get("gaze_ratio")
+        g_pct = f"{round(float(g_ratio) * 100)}%" if g_ratio is not None else ""
+        gaze = (
+            f"[#39c5cf]👀注視{g_pct}{facing_tag}[/]"
+            if f.get("looking_at_cam")
+            else f"[#8b949e]·よそ見{g_pct}{facing_tag}[/]"
+        )
+        mouth = "[#ff7eb6]🗣口:動[/]" if f.get("mouth_moving") else "[#6e7681]🤐口:静[/]"
+        stab_s = (
+            f" [#6e7681]安定{round(float(f['presence_conf']) * 100)}%[/]"
+            if f.get("presence_conf") is not None
+            else ""
+        )
+        asd_s = f" [#6e7681]asd={float(f['asd_score']):+.2f}[/]" if f.get("asd_score") is not None else ""
+        chunks.append(f"[#e6edf3]{label}[/] {gaze} {mouth}{stab_s}{asd_s}")
+    if len(faces) > 3:
+        chunks.append(f"[#6e7681]+{len(faces) - 3}[/]")
+    return "👁 " + "  [#30363d]|[/]  ".join(chunks)
+
+
 # --------------------------------------------------------------------------------------------
 # Eye geometry
 # --------------------------------------------------------------------------------------------

@@ -1,8 +1,7 @@
-"""Shared visual scene context schema for both local PC camera and phone browser vision.
+"""Lightweight shared visual context schema (face recognition + gaze + mouth motion).
 
-Pure Python (no OpenCV/MediaPipe imports) so both the PC perception worker and the
-phone WebSocket bridge can construct, serialize, and format identical lightweight
-visual context for the LLM without sending raw images over the network.
+Pure Python (no OpenCV/MediaPipe imports) so both PC CameraWorker and phone browser
+FaceLandmarker produce the exact same lightweight reference context for the LLM.
 """
 
 from __future__ import annotations
@@ -18,20 +17,19 @@ _FACING_JA = {
     "right": "右向き",
     "up": "上向き",
     "down": "下向き",
-    "away": "よそ向き",
-    "back": "後ろ向き",
     "unknown": "不明",
 }
 _DIST_JA = {"near": "近距離", "mid": "中距離", "far": "遠距離", "unknown": "不明"}
-_TREND_JA = {"approaching": "接近中", "leaving": "離脱中", "steady": ""}
-_POSTURE_JA = {
-    "sitting": "着座",
-    "standing": "立位",
-    "leaning_in": "前傾",
-    "unknown": "",
-}
-_GESTURE_JA = {"hand_raised": "挙手/手を振っている", "none": ""}
 _POS_JA = {"left": "左", "center": "中央", "right": "右"}
+
+
+def confidence_level_ja(score: float) -> str:
+    """Map a 0..1 certainty score to a concise Japanese confidence tier."""
+    if score >= 0.75:
+        return "高"
+    if score >= 0.45:
+        return "中"
+    return "低"
 
 
 def classify_position(x_norm: float | None) -> str:
@@ -62,18 +60,6 @@ def classify_face_facing(yaw_deg: float | None, pitch_deg: float | None = None) 
     return "front"
 
 
-def classify_distance_trend(prev_size: float | None, curr_size: float | None) -> str:
-    """Detect whether a person is approaching or leaving based on relative apparent size."""
-    if prev_size is None or curr_size is None or prev_size <= 1e-4:
-        return "steady"
-    ratio = curr_size / prev_size
-    if ratio >= 1.15:
-        return "approaching"
-    if ratio <= 0.87:
-        return "leaving"
-    return "steady"
-
-
 @dataclass
 class PersonVisualState:
     id: str
@@ -82,21 +68,16 @@ class PersonVisualState:
     position: str = "center"  # left | center | right
     x_norm: float | None = None
     distance: str = "unknown"  # near | mid | far | unknown
-    distance_trend: str = "steady"  # approaching | steady | leaving
-    face_facing: str = "unknown"  # front | left | right | up | down | away | unknown
-    body_facing: str = "unknown"  # front | left | right | back | unknown
+    face_facing: str = "unknown"  # front | left | right | up | down | unknown
     looking_at_cam: bool = False
     mouth_moving: bool = False
     asd_score: float | None = None
-    posture: str = "unknown"  # sitting | standing | leaning_in | unknown
-    gesture: str = "none"  # none | hand_raised
     yaw_deg: float | None = None
     pitch_deg: float | None = None
-
-    def effective_facing(self) -> str:
-        if self.face_facing not in ("", "unknown"):
-            return self.face_facing
-        return self.body_facing
+    presence_conf: float | None = None  # 0..1 fraction of recent frames where this face was detected
+    id_conf: float | None = None  # 0..1 face embedding match confidence
+    gaze_ratio: float | None = None  # 0..1 fraction of recent frames looking at camera
+    mouth_ratio: float | None = None  # 0..1 fraction of recent frames with mouth moving
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -104,13 +85,9 @@ class PersonVisualState:
             "is_owner": self.is_owner,
             "position": self.position,
             "distance": self.distance,
-            "distance_trend": self.distance_trend,
             "face_facing": self.face_facing,
-            "body_facing": self.body_facing,
             "looking_at_cam": self.looking_at_cam,
             "mouth_moving": self.mouth_moving,
-            "posture": self.posture,
-            "gesture": self.gesture,
         }
         if self.display_name:
             out["display_name"] = self.display_name
@@ -122,6 +99,14 @@ class PersonVisualState:
             out["yaw_deg"] = round(float(self.yaw_deg), 1)
         if self.pitch_deg is not None:
             out["pitch_deg"] = round(float(self.pitch_deg), 1)
+        if self.presence_conf is not None:
+            out["presence_conf"] = round(max(0.0, min(1.0, float(self.presence_conf))), 2)
+        if self.id_conf is not None:
+            out["id_conf"] = round(max(0.0, min(1.0, float(self.id_conf))), 2)
+        if self.gaze_ratio is not None:
+            out["gaze_ratio"] = round(max(0.0, min(1.0, float(self.gaze_ratio))), 2)
+        if self.mouth_ratio is not None:
+            out["mouth_ratio"] = round(max(0.0, min(1.0, float(self.mouth_ratio))), 2)
         return out
 
     def to_legacy_face_dict(self) -> dict[str, Any]:
@@ -134,12 +119,19 @@ class PersonVisualState:
             "distance": self.distance if self.distance != "unknown" else "mid",
             "position": self.position,
             "face_facing": self.face_facing,
-            "body_facing": self.body_facing,
-            "posture": self.posture,
-            "distance_trend": self.distance_trend,
         }
         if self.asd_score is not None:
             item["asd_score"] = round(float(self.asd_score), 2)
+        if self.yaw_deg is not None:
+            item["yaw_deg"] = round(float(self.yaw_deg), 1)
+        if self.presence_conf is not None:
+            item["presence_conf"] = round(max(0.0, min(1.0, float(self.presence_conf))), 2)
+        if self.id_conf is not None:
+            item["id_conf"] = round(max(0.0, min(1.0, float(self.id_conf))), 2)
+        if self.gaze_ratio is not None:
+            item["gaze_ratio"] = round(max(0.0, min(1.0, float(self.gaze_ratio))), 2)
+        if self.mouth_ratio is not None:
+            item["mouth_ratio"] = round(max(0.0, min(1.0, float(self.mouth_ratio))), 2)
         if self.display_name:
             item["display_name"] = self.display_name
         return item
@@ -157,24 +149,19 @@ class PersonVisualState:
         face_facing = str(data.get("face_facing") or "").strip().lower()
         if face_facing not in _FACING_JA:
             face_facing = classify_face_facing(yaw_deg, pitch_deg)
-        body_facing = str(data.get("body_facing") or "unknown").strip().lower()
-        if body_facing not in ("front", "left", "right", "back", "unknown"):
-            body_facing = "unknown"
         distance = str(data.get("distance") or "unknown").strip().lower()
         if distance not in _DIST_JA:
             distance = "unknown"
-        trend = str(data.get("distance_trend") or "steady").strip().lower()
-        if trend not in _TREND_JA:
-            trend = "steady"
-        posture = str(data.get("posture") or "unknown").strip().lower()
-        if posture not in _POSTURE_JA:
-            posture = "unknown"
-        gesture = str(data.get("gesture") or "none").strip().lower()
-        if gesture not in _GESTURE_JA:
-            gesture = "none"
         raw_asd = data.get("asd_score")
         asd_score = float(raw_asd) if isinstance(raw_asd, (int, float)) else None
-        pid = str(data.get("id") or data.get("face_id") or f"person_{index}").strip()
+
+        def _unit(key: str) -> float | None:
+            val = data.get(key)
+            if isinstance(val, (int, float)):
+                return max(0.0, min(1.0, float(val)))
+            return None
+
+        pid = str(data.get("id") or data.get("face_id") or f"face_{index}").strip()
         disp = data.get("display_name")
         return cls(
             id=pid,
@@ -183,90 +170,66 @@ class PersonVisualState:
             position=position,
             x_norm=x_norm,
             distance=distance,
-            distance_trend=trend,
             face_facing=face_facing,
-            body_facing=body_facing,
             looking_at_cam=bool(data.get("looking_at_cam", False)),
             mouth_moving=bool(data.get("mouth_moving", False)),
             asd_score=asd_score,
-            posture=posture,
-            gesture=gesture,
             yaw_deg=yaw_deg,
             pitch_deg=pitch_deg,
+            presence_conf=_unit("presence_conf"),
+            id_conf=_unit("id_conf"),
+            gaze_ratio=_unit("gaze_ratio"),
+            mouth_ratio=_unit("mouth_ratio"),
         )
 
 
 def infer_relations(people: list[PersonVisualState]) -> list[str]:
-    """Derive high-level spatial interaction cues between detected people and the camera."""
-    if not people:
+    """Derive simple face-orientation cues between reliably detected faces and the camera."""
+    stable = [p for p in people if p.presence_conf is None or p.presence_conf >= 0.35]
+    if not stable:
         return []
     relations: list[str] = []
-
-    if len(people) >= 2:
+    if len(stable) >= 2:
         ordered = sorted(
-            people,
+            stable,
             key=lambda p: p.x_norm if p.x_norm is not None else _POS_ORDER.get(p.position, 0.5),
         )
-        facing_each_other = False
-        one_facing_other = False
         for i in range(len(ordered)):
             for j in range(i + 1, len(ordered)):
-                left_p, right_p = ordered[i], ordered[j]
-                lf = left_p.effective_facing()
-                rf = right_p.effective_facing()
-                if lf == "right" and rf == "left":
-                    facing_each_other = True
-                elif lf == "right" or rf == "left":
-                    one_facing_other = True
-        if facing_each_other:
-            relations.append("facing_each_other")
-        elif one_facing_other:
-            relations.append("oriented_toward_other_person")
+                if ordered[i].face_facing == "right" and ordered[j].face_facing == "left":
+                    relations.append("facing_each_other")
+                    break
+            if "facing_each_other" in relations:
+                break
 
-    if any(p.looking_at_cam and p.mouth_moving for p in people):
+    if any(p.looking_at_cam and p.mouth_moving for p in stable):
         relations.append("addressing_camera")
-    elif any(p.looking_at_cam for p in people):
+    elif any(p.looking_at_cam for p in stable):
         relations.append("looking_at_camera")
-
-    if any(p.distance_trend == "approaching" for p in people):
-        relations.append("approaching_camera")
-
-    if all(
-        (p.body_facing == "back" or p.face_facing in ("away", "back")) and not p.looking_at_cam
-        for p in people
-    ):
-        relations.append("all_turned_away")
-
     return relations
 
 
 def summarize_visual_scene(scene: VisualScene) -> str:
-    """Create a concise one-line Japanese summary of the current visual scene."""
+    """Create a concise one-line Japanese summary of detected faces."""
     if not scene.camera_active:
         return "カメラ未使用（映像情報なし）"
     n = len(scene.people) if scene.people else max(0, int(scene.person_count))
     if n == 0:
         sec = scene.seconds_since_last_person
         if sec is not None and sec >= 1.0:
-            return f"画面内に人は映っていない（最後に人が映ってから約{int(round(sec))}秒経過）"
-        return "画面内に人は映っていない（カメラ範囲外）"
+            return f"顔は映っていない（最後に映ってから約{round(sec)}秒経過）"
+        return "顔は映っていない"
 
     notes: list[str] = []
     if "facing_each_other" in scene.relations:
         notes.append("互いに向き合っている")
-    elif "oriented_toward_other_person" in scene.relations:
-        notes.append("別の人の方を向いている")
     if "addressing_camera" in scene.relations:
         notes.append("カメラを見て口が動いている人がいる")
     elif "looking_at_camera" in scene.relations:
         notes.append("カメラを見ている人がいる")
-    if "approaching_camera" in scene.relations:
-        notes.append("カメラへ接近中")
-    if "all_turned_away" in scene.relations:
-        notes.append("カメラに背を向けている")
 
     suffix = f"（{'・'.join(notes)}）" if notes else ""
-    return f"画面内に{n}人{suffix}"
+    return f"顔{n}人検出{suffix}"
 
 
 @dataclass
@@ -355,7 +318,7 @@ def format_visual_context_for_prompt(
     *,
     legacy_faces: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Format a VisualScene into a compact, readable reference block for the main LLM prompt."""
+    """Format a VisualScene into a compact reference block for the main LLM prompt."""
     eff = scene
     if eff is None:
         if legacy_faces:
@@ -376,20 +339,28 @@ def format_visual_context_for_prompt(
             name = f"{p.id}(OWNER)"
         parts = [f"位置={_POS_JA.get(p.position, p.position)}"]
         if p.distance != "unknown":
-            dist_s = _DIST_JA.get(p.distance, p.distance)
-            tr = _TREND_JA.get(p.distance_trend, "")
-            parts.append(f"距離={dist_s}({tr})" if tr else f"距離={dist_s}")
+            parts.append(f"距離={_DIST_JA.get(p.distance, p.distance)}")
         if p.face_facing != "unknown":
-            parts.append(f"顔={_FACING_JA.get(p.face_facing, p.face_facing)}")
-        if p.body_facing != "unknown":
-            parts.append(f"体={_FACING_JA.get(p.body_facing, p.body_facing)}")
-        parts.append("カメラ注視=はい" if p.looking_at_cam else "カメラ注視=いいえ")
-        parts.append("口動き=あり" if p.mouth_moving else "口動き=なし")
-        posture_ja = _POSTURE_JA.get(p.posture, "")
-        if posture_ja:
-            parts.append(f"姿勢={posture_ja}")
-        gesture_ja = _GESTURE_JA.get(p.gesture, "")
-        if gesture_ja:
-            parts.append(f"ジェスチャ={gesture_ja}")
+            parts.append(f"顔向き={_FACING_JA.get(p.face_facing, p.face_facing)}")
+        if p.gaze_ratio is not None:
+            parts.append(f"カメラ注視={round(p.gaze_ratio * 100)}%")
+        else:
+            parts.append("カメラ注視=はい" if p.looking_at_cam else "カメラ注視=いいえ")
+
+        if p.mouth_moving:
+            m_details: list[str] = []
+            if p.mouth_ratio is not None:
+                m_details.append(f"確度{confidence_level_ja(p.mouth_ratio)}")
+            if p.asd_score is not None:
+                m_details.append(f"asd={p.asd_score:+.2f}")
+            parts.append(f"口動き=あり({', '.join(m_details)})" if m_details else "口動き=あり")
+        else:
+            parts.append("口動き=なし")
+
+        if p.presence_conf is not None:
+            pct = round(p.presence_conf * 100)
+            parts.append(f"認識安定度={confidence_level_ja(p.presence_conf)}({pct}%)")
+        if p.id_conf is not None and p.id_conf < 0.45 and not p.id.startswith(("face_unknown", "face_pending")):
+            parts.append("ID確度=低")
         lines.append(f"  - {name}: " + " / ".join(parts))
     return "\n".join(lines) + "\n"

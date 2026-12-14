@@ -447,6 +447,8 @@ class TurnHandlerMixin:
             if callable(get_scene) and (self.camera is not None or getattr(self, "_external_visual_scene", None) is not None):
                 visual_scene = get_scene(window_sec=2.5)
         visual_context_block = format_visual_context_for_prompt(visual_scene, legacy_faces=faces)
+        if visual_scene is not None and visual_scene.camera_active:
+            self._log(f"  👁️ [VISION -> LLM]\n{visual_context_block.rstrip()}")
         prompt = (
             f"{header}\n"
             f"{ambient_block}"

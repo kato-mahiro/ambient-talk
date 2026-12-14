@@ -261,24 +261,52 @@ class AmbientDebugApp(App[None]):
         self.query_one("#status-bar", Static).update(bar)
 
     def _render_faces_panel(self, st: StatusSnapshot) -> None:
-        if not st.camera_connected:
-            self.query_one("#faces-panel", Static).update("(カメラ OFF)")
+        get_scene = getattr(self.orchestrator, "get_visual_scene", None)
+        scene = get_scene(window_sec=1.5, live_speaking=True) if callable(get_scene) else None
+        if scene is None or not scene.camera_active:
+            if not st.camera_connected:
+                self.query_one("#faces-panel", Static).update("(カメラ OFF)")
+                return
+            if not st.faces:
+                self.query_one("#faces-panel", Static).update("検出なし (faces=0)")
+                return
+            lines: list[str] = [f"ASD閾値: {st.asd_threshold:+.1f} (Ctrl+←/→)"]
+            for f in st.faces:
+                tag = f["face_id"]
+                if f.get("display_name"):
+                    tag += f"({f['display_name']})"
+                elif f.get("is_owner_face"):
+                    tag += "(OWNER)"
+                gaze = "👀CAM" if f.get("looking_at_cam") else "🙈---"
+                mouth = "🗣️TALK" if f.get("mouth_moving") else "🤐----"
+                asd_sc = f.get("asd_score")
+                sc_txt = f"asd={asd_sc:+.2f}" if asd_sc is not None else "asd=--"
+                lines.append(f"{tag}\n  {gaze} {mouth} [{f.get('distance', '?')}]\n  {sc_txt}")
+            self.query_one("#faces-panel", Static).update("\n".join(lines))
             return
-        if not st.faces:
-            self.query_one("#faces-panel", Static).update("検出なし (faces=0)")
+
+        lines = [
+            f"👁️ {scene.summary}",
+            f"ASD閾値: {st.asd_threshold:+.1f} (Ctrl+←/→)",
+        ]
+        if not scene.people:
+            self.query_one("#faces-panel", Static).update("\n".join(lines))
             return
-        lines: list[str] = [f"ASD閾値: {st.asd_threshold:+.1f} (Ctrl+←/→)"]
-        for f in st.faces:
-            tag = f["face_id"]
-            if f.get("display_name"):
-                tag += f"({f['display_name']})"
-            elif f.get("is_owner_face"):
+        for p in scene.people:
+            tag = p.id
+            if p.display_name:
+                tag += f"({p.display_name})"
+            elif p.is_owner:
                 tag += "(OWNER)"
-            gaze = "👀CAM" if f.get("looking_at_cam") else "🙈---"
-            mouth = "🗣️TALK" if f.get("mouth_moving") else "🤐----"
-            asd_sc = f.get("asd_score")
-            sc_txt = f"asd={asd_sc:+.2f}" if asd_sc is not None else "asd=--"
-            lines.append(f"{tag}\n  {gaze} {mouth} [{f.get('distance', '?')}]\n  {sc_txt}")
+            g_pct = f"{round(p.gaze_ratio * 100)}%" if p.gaze_ratio is not None else ""
+            gaze = f"👀CAM{g_pct}" if p.looking_at_cam else f"🙈---{g_pct}"
+            mouth = "🗣️TALK" if p.mouth_moving else "🤐----"
+            yaw_s = f"yaw={p.yaw_deg:+.0f}°" if p.yaw_deg is not None else p.face_facing
+            asd_s = f"asd={p.asd_score:+.2f}" if p.asd_score is not None else "asd=--"
+            stab_s = f" 安定={round(p.presence_conf * 100)}%" if p.presence_conf is not None else ""
+            lines.append(
+                f"{tag}\n  {gaze} {mouth} [{p.distance}/{p.position}]\n  {yaw_s} {asd_s}{stab_s}"
+            )
         self.query_one("#faces-panel", Static).update("\n".join(lines))
 
     def _render_tasks_panel(self, st: StatusSnapshot, spin: str) -> None:

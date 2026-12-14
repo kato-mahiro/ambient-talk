@@ -306,8 +306,8 @@ async def test_phone_bridge_vision_assets_and_visual_scene_ws(tmp_path: Path) ->
                             "source": "phone",
                             "camera_active": True,
                             "people": [
-                                {"id": "person_1", "x_norm": 0.22, "yaw_deg": 30.0, "body_facing": "right"},
-                                {"id": "person_2", "x_norm": 0.78, "yaw_deg": -30.0, "body_facing": "left"},
+                                {"id": "face_1", "x_norm": 0.22, "yaw_deg": 30.0, "mouth_moving": True},
+                                {"id": "face_2", "x_norm": 0.78, "yaw_deg": -30.0, "mouth_moving": False},
                             ],
                         },
                     }

@@ -912,19 +912,25 @@
     updateConnIndicator();
   }
 
-  // ---- Local browser vision (MediaPipe Face + Pose Lite -> lightweight JSON context only) ----
+  // ---- Local browser vision (lightweight MediaPipe FaceLandmarker -> JSON context only) ----
   let camEnabled = false;
   let camStream = null;
   let camLoopTimer = null;
   let visionInitPromise = null;
   let faceLandmarker = null;
-  let poseLandmarker = null;
   let lastVisionTsMs = 0;
   let lastPersonSeenAt = 0;
-  let prevFaceSizes = [];
   let prevMouthScores = [];
+  let visionHistory = [];
   let lastSentSceneSig = "";
   let lastSentSceneAt = 0;
+
+  function medianNum(vals) {
+    if (!vals.length) return 0;
+    const s = [...vals].sort((a, b) => a - b);
+    const m = Math.floor(s.length / 2);
+    return (s.length % 2 === 1) ? s[m] : 0.5 * (s[m - 1] + s[m]);
+  }
 
   async function ensureVisionModels() {
     if (faceLandmarker) return true;
@@ -943,26 +949,10 @@
           outputFacialTransformationMatrixes: true,
         });
       }
-      async function createPose(delegate) {
-        return mod.PoseLandmarker.createFromOptions(vision, {
-          baseOptions: { modelAssetPath: "/vision-assets/pose_landmarker_lite.task", delegate },
-          runningMode: "VIDEO",
-          numPoses: 3,
-          minPoseDetectionConfidence: 0.45,
-          minPosePresenceConfidence: 0.45,
-          minTrackingConfidence: 0.45,
-        });
-      }
-
       try {
         faceLandmarker = await createFace("GPU");
       } catch (_) {
         faceLandmarker = await createFace("CPU");
-      }
-      try {
-        poseLandmarker = await createPose("GPU");
-      } catch (_) {
-        try { poseLandmarker = await createPose("CPU"); } catch (_) { poseLandmarker = null; }
       }
       return true;
     })().catch((err) => {
@@ -1008,60 +998,6 @@
     return [mouthAct, gazeDev];
   }
 
-  function extractPose(lms) {
-    if (!lms || lms.length < 25) return null;
-    const vis = (lm) => (lm && typeof lm.visibility === "number" ? lm.visibility : 1.0);
-    const lSh = lms[11], rSh = lms[12];
-    if (vis(lSh) < 0.35 && vis(rSh) < 0.35) return null;
-    const cx = 0.5 * (lSh.x + rSh.x);
-    const shDx = lSh.x - rSh.x;
-    const shW = Math.abs(shDx);
-    const shY = 0.5 * (lSh.y + rSh.y);
-    const shZ = 0.5 * (lSh.z + rSh.z);
-    const shDz = lSh.z - rSh.z;
-    const distance = shW >= 0.27 ? "near" : (shW >= 0.13 ? "mid" : "far");
-
-    const nose = lms[0];
-    const noseVis = vis(nose);
-    let bodyFacing = "unknown";
-    if (shDx < -0.04 && (noseVis < 0.5 || nose.z > shZ + 0.05)) {
-      bodyFacing = "back";
-    } else {
-      const turn = shDz / Math.max(shW, 0.08);
-      if (turn >= 0.65) bodyFacing = "right";
-      else if (turn <= -0.65) bodyFacing = "left";
-      else if (shDx > 0.03) bodyFacing = "front";
-    }
-
-    let posture = "unknown";
-    const lHip = lms[23], rHip = lms[24];
-    const hipsVis = vis(lHip) >= 0.45 && vis(rHip) >= 0.45;
-    const hipY = 0.5 * (lHip.y + rHip.y);
-    const torsoH = Math.max(0.08, Math.abs(hipY - shY));
-    if (hipsVis && lms.length >= 27) {
-      const ks = [lms[25], lms[26]].filter((k) => vis(k) >= 0.45);
-      if (ks.length) {
-        const kneeY = ks.reduce((a, k) => a + k.y, 0) / ks.length;
-        const dy = kneeY - hipY;
-        if (dy >= torsoH * 0.65) posture = "standing";
-        else if (Math.abs(dy) <= torsoH * 0.45) posture = "sitting";
-      }
-    }
-    if (posture === "unknown" && noseVis >= 0.55 && (shZ - nose.z) >= 0.18 && distance === "near") {
-      posture = "leaning_in";
-    }
-
-    let gesture = "none";
-    for (const wIdx of [15, 16]) {
-      const w = lms[wIdx];
-      if (w && vis(w) >= 0.55 && w.y < shY - 0.08 && Math.hypot(w.x - cx, w.y - shY) >= 0.08) {
-        gesture = "hand_raised";
-        break;
-      }
-    }
-    return { x_norm: Math.max(0, Math.min(1, cx)), distance, body_facing: bodyFacing, posture, gesture };
-  }
-
   function runVisionStep() {
     if (!camEnabled || !faceLandmarker) return;
     const video = els.localVideo;
@@ -1071,20 +1007,10 @@
     lastVisionTsMs = nowMs;
 
     let faceRes = null;
-    let poseRes = null;
     try { faceRes = faceLandmarker.detectForVideo(video, nowMs); } catch (_) {}
-    if (poseLandmarker) {
-      try { poseRes = poseLandmarker.detectForVideo(video, nowMs); } catch (_) {}
-    }
 
-    const poses = (poseRes && poseRes.landmarks ? poseRes.landmarks : [])
-      .map(extractPose)
-      .filter(Boolean);
-    const usedPoses = new Set();
-    const people = [];
-    const nextSizes = [];
+    const rawFaces = [];
     const nextMouths = [];
-
     const faceList = (faceRes && faceRes.faceLandmarks) ? faceRes.faceLandmarks : [];
     const blendList = (faceRes && faceRes.faceBlendshapes) ? faceRes.faceBlendshapes : [];
     const matList = (faceRes && faceRes.facialTransformationMatrixes) ? faceRes.facialTransformationMatrixes : [];
@@ -1099,11 +1025,6 @@
       const xNorm = Math.max(0, Math.min(1, 0.5 * (minX + maxX)));
       const widthNorm = Math.max(0.01, maxX - minX);
       const distance = widthNorm >= 0.22 ? "near" : (widthNorm >= 0.11 ? "mid" : "far");
-      const prevSz = prevFaceSizes[i];
-      const trend = prevSz
-        ? (widthNorm / prevSz >= 1.15 ? "approaching" : (widthNorm / prevSz <= 0.87 ? "leaving" : "steady"))
-        : "steady";
-      nextSizes.push(widthNorm);
 
       const [yawDeg, pitchDeg] = extractFaceYawPitch(matList[i], lms);
       const [mouthAct, gazeDev] = extractBlendMetrics(blendList[i]);
@@ -1112,49 +1033,46 @@
       nextMouths.push(mouthAct);
       const lookingAtCam = Math.abs(yawDeg) <= 22 && Math.abs(pitchDeg) <= 20 && gazeDev < 0.45;
 
-      let matchedPose = null;
-      let bestDx = 0.24, bestIdx = -1;
-      for (let j = 0; j < poses.length; j++) {
-        if (usedPoses.has(j)) continue;
-        const dx = Math.abs(poses[j].x_norm - xNorm);
-        if (dx < bestDx) { bestDx = dx; bestIdx = j; matchedPose = poses[j]; }
-      }
-      if (bestIdx >= 0) usedPoses.add(bestIdx);
-
-      people.push({
-        id: `person_${i + 1}`,
-        x_norm: Math.round(xNorm * 1000) / 1000,
-        distance,
-        distance_trend: trend,
-        yaw_deg: yawDeg,
-        pitch_deg: pitchDeg,
-        body_facing: matchedPose ? matchedPose.body_facing : "unknown",
-        looking_at_cam: lookingAtCam,
-        mouth_moving: mouthMoving,
-        posture: matchedPose ? matchedPose.posture : "unknown",
-        gesture: matchedPose ? matchedPose.gesture : "none",
-      });
+      rawFaces.push({ xNorm, distance, yawDeg, pitchDeg, lookingAtCam, mouthMoving });
     }
-    prevFaceSizes = nextSizes;
+    rawFaces.sort((a, b) => a.xNorm - b.xNorm);
     prevMouthScores = nextMouths;
 
-    let extraIdx = people.length + 1;
-    for (let j = 0; j < poses.length; j++) {
-      if (usedPoses.has(j)) continue;
-      const p = poses[j];
-      people.push({
-        id: `person_${extraIdx++}`,
-        x_norm: Math.round(p.x_norm * 1000) / 1000,
-        distance: p.distance,
-        distance_trend: "steady",
-        face_facing: p.body_facing === "back" ? "away" : "unknown",
-        body_facing: p.body_facing,
-        looking_at_cam: false,
-        mouth_moving: false,
-        posture: p.posture,
-        gesture: p.gesture,
-      });
-    }
+    visionHistory.push(rawFaces);
+    if (visionHistory.length > 4) visionHistory.shift();
+    const totalFrames = Math.max(1, visionHistory.length);
+
+    // Smooth each currently detected face over the recent 4-frame window (~1.2s)
+    const people = rawFaces.map((cur, idx) => {
+      const samples = [];
+      for (const frame of visionHistory) {
+        let best = null, bestD = 0.18;
+        for (const f of frame) {
+          const d = Math.abs(f.xNorm - cur.xNorm);
+          if (d < bestD) { bestD = d; best = f; }
+        }
+        if (best) samples.push(best);
+      }
+      if (!samples.length) samples.push(cur);
+      const xNorm = medianNum(samples.map((s) => s.xNorm));
+      const yawDeg = Math.round(medianNum(samples.map((s) => s.yawDeg)) * 10) / 10;
+      const pitchDeg = Math.round(medianNum(samples.map((s) => s.pitchDeg)) * 10) / 10;
+      const gazeRatio = samples.filter((s) => s.lookingAtCam).length / samples.length;
+      const mouthRatio = samples.filter((s) => s.mouthMoving).length / samples.length;
+      const presenceConf = Math.min(1, samples.length / totalFrames);
+      return {
+        id: `face_${idx + 1}`,
+        x_norm: Math.round(xNorm * 1000) / 1000,
+        distance: cur.distance,
+        yaw_deg: yawDeg,
+        pitch_deg: pitchDeg,
+        looking_at_cam: gazeRatio >= 0.5,
+        mouth_moving: samples.length === 1 ? cur.mouthMoving : mouthRatio >= 0.4,
+        presence_conf: Math.round(presenceConf * 100) / 100,
+        gaze_ratio: Math.round(gazeRatio * 100) / 100,
+        mouth_ratio: Math.round(mouthRatio * 100) / 100,
+      };
+    });
 
     const nowWall = Date.now();
     if (people.length > 0) lastPersonSeenAt = nowWall;
@@ -1174,7 +1092,7 @@
 
     // Send only lightweight JSON context when state meaningfully changed or every 2.0s
     const sig = JSON.stringify(people.map((p) => [
-      p.distance, p.body_facing, p.looking_at_cam, p.mouth_moving, p.posture, p.gesture,
+      p.distance, p.looking_at_cam, p.mouth_moving,
       Math.round((p.yaw_deg || 0) / 15), Math.round((p.x_norm || 0.5) * 4),
     ]));
     if ((sig !== lastSentSceneSig && (nowWall - lastSentSceneAt) >= 450) || (nowWall - lastSentSceneAt) >= 2000) {
@@ -1212,6 +1130,7 @@
 
   function stopCameraVision(silent) {
     camEnabled = false;
+    visionHistory = [];
     if (camLoopTimer) { clearInterval(camLoopTimer); camLoopTimer = null; }
     if (camStream) {
       camStream.getTracks().forEach((t) => t.stop());

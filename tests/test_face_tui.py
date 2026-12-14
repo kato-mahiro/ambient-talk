@@ -9,6 +9,8 @@ from ambient_talk.tui.face_art import (
     append_chat,
     eye_params,
     face_frame,
+    format_face_vision_bar,
+    format_face_vision_lines,
     mouth_frame,
     render_eye,
     resolve_face_state,
@@ -167,3 +169,60 @@ def test_render_eye_tolerates_degenerate_sizes():
         render_eye(EyeParams(happy=True), w=w, h=h)
         render_eye(EyeParams(openness=0.0), w=w, h=h)
         render_eye(EyeParams(), w=w, h=h)
+
+
+def test_format_face_vision_lines_and_bar():
+    assert "カメラ OFF" in format_face_vision_bar([], camera_connected=False)
+    assert "カメラ OFF" in "\n".join(format_face_vision_lines([], camera_connected=False))
+    assert "顔なし" in format_face_vision_bar([], camera_connected=True)
+    assert "顔なし" in "\n".join(format_face_vision_lines([], camera_connected=True))
+
+    faces = [
+        {
+            "face_id": "face_owner",
+            "is_owner_face": True,
+            "looking_at_cam": True,
+            "mouth_moving": True,
+            "face_facing": "front",
+            "yaw_deg": -2.0,
+            "asd_score": 0.85,
+            "distance": "near",
+            "gaze_ratio": 0.88,
+            "mouth_ratio": 0.75,
+            "presence_conf": 0.95,
+        },
+        {
+            "face_id": "face_002",
+            "display_name": "Guest",
+            "is_owner_face": False,
+            "looking_at_cam": False,
+            "mouth_moving": False,
+            "face_facing": "right",
+            "yaw_deg": 28.0,
+            "asd_score": -1.1,
+            "distance": "mid",
+            "gaze_ratio": 0.15,
+            "mouth_ratio": 0.0,
+            "presence_conf": 0.30,
+        },
+    ]
+    lines_txt = "\n".join(format_face_vision_lines(faces, camera_connected=True))
+    assert "face_owner(OWNER)" in lines_txt
+    assert "👀注視88%(正面)" in lines_txt
+    assert "🗣口:動(75%)" in lines_txt
+    assert "安定95%" in lines_txt
+    assert "yaw=-2°" in lines_txt
+    assert "asd=+0.85" in lines_txt
+    assert "face_002(Guest)" in lines_txt
+    assert "·よそ見15%(右)" in lines_txt
+    assert "🤐口:静" in lines_txt
+    assert "安定30%" in lines_txt
+
+    bar_txt = format_face_vision_bar(faces, camera_connected=True)
+    assert "face_owner(OWNER)" in bar_txt
+    assert "👀注視88%(正面)" in bar_txt
+    assert "🗣口:動" in bar_txt
+    assert "安定95%" in bar_txt
+    assert "face_002(Guest)" in bar_txt
+    assert "·よそ見15%(右)" in bar_txt
+    assert "🤐口:静" in bar_txt
