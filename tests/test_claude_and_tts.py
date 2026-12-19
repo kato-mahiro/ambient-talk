@@ -121,10 +121,16 @@ def test_speak_stream_parser_drops_structured_unclosed_tail():
 
 
 
-def test_tts_split_sentences():
-    assert split_sentences("りょうかい、うらでしらべておくね！おわったらしらせるよ。") == [
+def test_tts_split_sentences_keeps_short_clauses_together_by_default():
+    text = "りょうかい、うらでしらべておくね！おわったらしらせるよ、またあとで詳しく説明するね。"
+    assert split_sentences(text) == [
+        "りょうかい、うらでしらべておくね！おわったらしらせるよ、",
+        "またあとで詳しく説明するね。",
+    ]
+    assert split_sentences(text, min_chars=8) == [
         "りょうかい、うらでしらべておくね！",
-        "おわったらしらせるよ。",
+        "おわったらしらせるよ、",
+        "またあとで詳しく説明するね。",
     ]
 
 
@@ -205,18 +211,27 @@ def test_orchestrator_uses_unified_main_system_prompt(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_direct_mode_local_no_mouth_skips_claude_on_tv_noise(tmp_path):
+async def test_direct_mode_passes_no_mouth_scene_to_llm(tmp_path):
     import time
     from unittest.mock import AsyncMock
 
     from ambient_talk.runtime.orchestrator import AmbientOrchestrator
 
-    settings = Settings(ai_gateway_api_key="", soniox_api_key="", claude_workspace_dir=str(tmp_path))
+    settings = Settings(
+        _env_file=None,
+        ai_gateway_api_key="",
+        soniox_api_key="",
+        sound_cues=False,
+        claude_workspace_dir=str(tmp_path),
+    )
     orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False)
-    orch.claude_main.send = AsyncMock()  # type: ignore[method-assign]
+    orch.claude_main.send = AsyncMock(  # type: ignore[method-assign]
+        return_value=ClaudeTurnResult(
+            session_id="s1", full_text="<silent/>", spoken_segments=[], is_silent=True
+        )
+    )
 
-    # Visible face with mouth_moving=False and no callout keywords -> skipped locally without calling Claude
-    faces = [{"face_id": "owner", "looking_at_cam": False, "mouth_moving": False}]
+    faces = [{"face_id": "face_owner", "looking_at_cam": False, "mouth_moving": False}]
     await orch._handle_direct_utterance(
         spk="S2",
         raw_seg="次のニュースをお伝えします。",
@@ -226,7 +241,10 @@ async def test_direct_mode_local_no_mouth_skips_claude_on_tv_noise(tmp_path):
         ai_speaking=False,
         now_ts=time.monotonic(),
     )
-    assert orch.claude_main.send.await_count == 0
+    orch.claude_main.send.assert_awaited_once()
+    prompt = orch.claude_main.send.await_args.args[0]
+    assert "次のニュースをお伝えします。" in prompt
+    assert "口動き=なし" in prompt
     assert len(orch._ambient_background_log) == 1
     assert orch._ambient_background_log[-1]["text"] == "次のニュースをお伝えします。"
 
@@ -243,7 +261,7 @@ async def test_direct_mode_silent_wait_and_stop_tts_actions(tmp_path):
     orch.tts.unduck = MagicMock()  # type: ignore[method-assign]
     orch.tts.stop = MagicMock()  # type: ignore[method-assign]
 
-    faces = [{"face_id": "owner", "looking_at_cam": True, "mouth_moving": True}]
+    faces = [{"face_id": "face_owner", "looking_at_cam": True, "mouth_moving": True}]
 
     # 1. <silent/> while AI was speaking -> unducks TTS and logs ambient
     orch.claude_main.send = AsyncMock(  # type: ignore[method-assign]
@@ -251,7 +269,7 @@ async def test_direct_mode_silent_wait_and_stop_tts_actions(tmp_path):
     )
     await orch._handle_direct_utterance(
         spk="S1",
-        raw_seg="うん、なるほど",
+        raw_seg="その説明はあとで聞くね",
         is_manual=False,
         forced_action=None,
         faces=faces,
@@ -259,7 +277,7 @@ async def test_direct_mode_silent_wait_and_stop_tts_actions(tmp_path):
         now_ts=time.monotonic(),
     )
     assert orch.tts.unduck.call_count == 1
-    assert orch._ambient_background_log[-1]["text"] == "うん、なるほど"
+    assert orch._ambient_background_log[-1]["text"] == "その説明はあとで聞くね"
 
     # 2. <stop_tts/> -> stops TTS immediately
     orch.claude_main.send = AsyncMock(  # type: ignore[method-assign]
@@ -318,27 +336,38 @@ def test_tts_ducking_disabled_by_default_and_owner_only(tmp_path):
     assert orch_on._should_duck_for_live_speech(owner_talking) is True
 
 
-def test_partial_barge_in_on_owner_mouth(tmp_path):
+def test_partial_speech_only_ducks_until_llm_arbitrates(tmp_path):
     from ambient_talk.runtime.orchestrator import AmbientOrchestrator
 
     owner_talking = [{"face_id": "face_owner", "is_owner_face": True, "mouth_moving": True}]
     owner_silent = [{"face_id": "face_owner", "is_owner_face": True, "mouth_moving": False}]
     other_talking = [{"face_id": "face_001", "is_owner_face": False, "mouth_moving": True}]
 
-    settings = Settings(ai_gateway_api_key="", soniox_api_key="", claude_workspace_dir=str(tmp_path))
+    settings = Settings(
+        _env_file=None,
+        ai_gateway_api_key="",
+        soniox_api_key="",
+        claude_workspace_dir=str(tmp_path),
+    )
     orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False)
-    assert orch._should_barge_in_on_partial("ちょっと待って", owner_talking) is True
-    assert orch._should_barge_in_on_partial("うん、", owner_talking) is False  # backchannel
-    assert orch._should_barge_in_on_partial("なるほど。", owner_talking) is False
-    assert orch._should_barge_in_on_partial("ちょっと待って", owner_silent) is False
-    assert orch._should_barge_in_on_partial("ちょっと待って", other_talking) is False
-    assert orch._should_barge_in_on_partial("ちょっと待って", []) is False  # radio / no camera
+    assert orch._should_duck_for_partial("ちょっと待って", owner_talking) is True
+    assert orch._should_duck_for_partial("うん、", owner_talking) is False  # backchannel guard
+    assert orch._should_duck_for_partial("なるほど。", owner_talking) is False
+    # No phrase (including a stop word) decides to stop; camera only changes provisional ducking.
+    assert orch._should_duck_for_partial("ちょっと待って", owner_silent) is False
+    assert orch._should_duck_for_partial("ちょっと待って", other_talking) is False
+    assert orch._should_duck_for_partial("ちょっと待って", []) is False
+    assert orch._should_duck_for_partial("明日の天気はどうかな", owner_silent) is True
 
     off = Settings(
-        ai_gateway_api_key="", soniox_api_key="", claude_workspace_dir=str(tmp_path), barge_in_on_owner_mouth=False
+        _env_file=None,
+        ai_gateway_api_key="",
+        soniox_api_key="",
+        claude_workspace_dir=str(tmp_path),
+        barge_in_on_owner_mouth=False,
     )
     orch_off = AmbientOrchestrator(off, use_camera=False, use_mic=False)
-    assert orch_off._should_barge_in_on_partial("ちょっと待って", owner_talking) is False
+    assert orch_off._should_duck_for_partial("ちょっと待って", owner_talking) is False
 
 
 @pytest.mark.asyncio

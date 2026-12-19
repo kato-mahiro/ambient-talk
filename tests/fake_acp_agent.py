@@ -81,9 +81,9 @@ def run_prompt(sid):
             update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "c2", "status": "completed"})
         return "end_turn"
     if SCENARIO == "rogue":
-        # Runs a deletion without ever asking: the host must kill us.
+        # Reports a completed deletion without ever asking: the host must flag the bypass and kill us.
         update(sid, {"sessionUpdate": "tool_call", "toolCallId": "c3", "title": "rm", "kind": "execute",
-                     "status": "in_progress", "rawInput": {"command": "rm -r data"}})
+                     "status": "completed", "rawInput": {"command": "rm -r data"}})
         time.sleep(30)
         return "end_turn"
     if SCENARIO == "wait_permission":

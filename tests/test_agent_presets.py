@@ -184,7 +184,12 @@ def test_cli_parser_and_error_exit(monkeypatch: pytest.MonkeyPatch, capsys: pyte
     assert "does-not-exist" in capsys.readouterr().err
 
     # Missing executable prints helpful message to stderr and exits 2
-    monkeypatch.setattr("ambient_talk.agents.presets.shutil.which", lambda _name: None)
+    # Patch the CLI's validator directly: validate_agent_executables captures shutil.which
+    # in a default argument, so replacing shutil.which after import is ineffective.
+    monkeypatch.setattr(
+        "ambient_talk.cli.validate_agent_executables",
+        lambda _settings: (_ for _ in ()).throw(AgentSelectionError("opencode missing")),
+    )
     with pytest.raises(SystemExit) as exit_missing:
         main(["run", "--agent", "opencode"])
     assert exit_missing.value.code == 2

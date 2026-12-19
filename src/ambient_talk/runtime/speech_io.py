@@ -17,6 +17,66 @@ from ..stt.wake_monitor import WakeMonitor
 class SpeechIoMixin:
     """Manages audio input streams, endpoint holding, wait-more timers, and sleep wakeups."""
 
+    def _duck_for_partial_candidate(self, *, reason: str) -> None:
+        """Temporarily lower TTS while a possible interruption is being recognized.
+
+        This is reversible feedback only: it neither cancels the agent nor decides whether the
+        utterance is an interruption. The finalized utterance always reaches the main LLM.
+        """
+        if not getattr(self, "_partial_candidate_ducked", False):
+            self._partial_candidate_ducked = True
+            self._log(f"[BARGE CANDIDATE] 一時ダッキング ({reason})")
+        tts = getattr(self, "tts", None)
+        if tts is not None:
+            tts.duck(float(getattr(self.settings, "tts_duck_gain", 0.2)))
+
+        timer = getattr(self, "_partial_candidate_duck_timer", None)
+        if timer is not None:
+            timer.cancel()
+        timeout = max(0.1, float(getattr(self.settings, "barge_in_candidate_duck_timeout_sec", 8.0)))
+        try:
+            self._partial_candidate_duck_timer = asyncio.get_running_loop().call_later(
+                timeout, self._release_partial_candidate_duck
+            )
+        except RuntimeError:
+            self._partial_candidate_duck_timer = None
+
+    def _cancel_partial_candidate_duck_timeout(self) -> None:
+        timer = getattr(self, "_partial_candidate_duck_timer", None)
+        if timer is not None:
+            timer.cancel()
+        self._partial_candidate_duck_timer = None
+
+    def _release_partial_candidate_duck(self) -> None:
+        self._cancel_partial_candidate_duck_timeout()
+        if not getattr(self, "_partial_candidate_ducked", False):
+            return
+        self._partial_candidate_ducked = False
+        tts = getattr(self, "tts", None)
+        if tts is not None:
+            tts.unduck()
+
+    def _release_partial_candidate_duck_if_idle(self) -> None:
+        if not getattr(self, "_partial_candidate_ducked", False):
+            return
+        inflight = getattr(self, "_inflight_utterance_tasks", set())
+        if len(inflight) > 1:
+            return
+        if not self._utterance_queue.empty() or self._endpoint_hold_segs:
+            return
+        hold = float(getattr(self.settings, "stt_endpoint_hold_sec", 0.9))
+        quiet = time.monotonic() - self._last_partial_ts
+        if quiet < max(0.0, hold):
+            self._cancel_partial_candidate_duck_timeout()
+            try:
+                self._partial_candidate_duck_timer = asyncio.get_running_loop().call_later(
+                    max(0.05, hold - quiet), self._release_partial_candidate_duck_if_idle
+                )
+            except RuntimeError:
+                self._partial_candidate_duck_timer = None
+            return
+        self._release_partial_candidate_duck()
+
     def _cancel_endpoint_hold(self) -> None:
         """Drop a pending endpoint turn (e.g. on stop / SLEEP)."""
         if self._endpoint_hold_task is not None and not self._endpoint_hold_task.done():
@@ -24,6 +84,7 @@ class SpeechIoMixin:
         self._endpoint_hold_task = None
         self._endpoint_hold_segs.clear()
         self._endpoint_hold_started_ts = 0.0
+        self._release_partial_candidate_duck()
 
     def _hold_endpoint_segments(self, kept: list[tuple[str, str]]) -> None:
         """Hold endpoint text until the owner has really stopped talking.
@@ -92,6 +153,8 @@ class SpeechIoMixin:
         if segs:
             self._log(f"[STT HOLD] 発話の続きを待ってから確定 (無音 {quiet_for:.2f}s)")
             self._enqueue_endpoint_segments(segs)
+        else:
+            self._release_partial_candidate_duck()
 
     def _enqueue_endpoint_segments(self, kept: list[tuple[str, str]]) -> None:
         if not kept:
@@ -382,45 +445,38 @@ class SpeechIoMixin:
                         if plain and (not self._recent_partials or self._recent_partials[-1] != plain):
                             self._recent_partials.append(plain)
                         by_spk: dict[str, float] = getattr(self, "_last_partial_by_speaker", {})
-                        if self.tts.is_speaking:
-                            if plain:
-                                sim = self.echo_guard.text_echo_similarity(plain)
-                                faces_now = (
-                                    self.camera.get_recent_faces_snapshot(window_sec=1.0, live_speaking=True)
-                                    if self.camera
-                                    else []
-                                )
-                                mouth_ok = (not faces_now) or any(f.get("mouth_moving") for f in faces_now)
-                                if sim < self.echo_guard.similarity_threshold and mouth_ok:
-                                    for spk_p in partial_spks:
-                                        by_spk[spk_p] = now_p
-                                    self._last_partial_ts = now_p
-                                    # Stop immediately on the live partial instead of waiting for endpoint + agent round-trip.
-                                    should_barge, barge_reason = self._evaluate_partial_barge_in(plain, faces_now)
-                                    if should_barge:
-                                        self._trigger_partial_barge_in(
-                                            plain, reason=barge_reason, faces=faces_now
-                                        )
-                                        return
-                                    # Ambient audio alone must never lower the volume: duck only
-                                    # when enabled AND the owner is visibly speaking on camera.
-                                    if self._should_duck_for_live_speech(faces_now):
-                                        self.tts.duck(self.settings.tts_duck_gain)
-                        else:
-                            for spk_p in partial_spks:
-                                by_spk[spk_p] = now_p
-                            self._last_partial_ts = now_p
+                        if plain:
+                            sim = self.echo_guard.text_echo_similarity(plain)
+                            faces_now = (
+                                self.camera.get_recent_faces_snapshot(window_sec=1.0, live_speaking=True)
+                                if self.camera
+                                else []
+                            )
+                            if sim < self.echo_guard.similarity_threshold:
+                                for spk_p in partial_spks:
+                                    by_spk[spk_p] = now_p
+                                self._last_partial_ts = now_p
+                                # This only attenuates audio temporarily. It never interrupts the
+                                # current agent/TTS; semantic routing happens on the final utterance.
+                                if self._response_pending():
+                                    should_duck, duck_reason = self._evaluate_partial_duck(plain, faces_now)
+                                    if should_duck:
+                                        self._duck_for_partial_candidate(reason=duck_reason)
+                                # Preserve the separately configurable owner-only live ducking behavior.
+                                if self.tts.is_speaking and self._should_duck_for_live_speech(faces_now):
+                                    self.tts.duck(self.settings.tts_duck_gain)
 
                 def _on_endpoint(final_segs: list[SpeakerSegment]) -> None:
                     self._set_live_stt("")
                     kept: list[tuple[str, str]] = []
                     for seg in final_segs:
                         spk = f"S{seg.speaker}" if seg.speaker else "S?"
-                        if self.claude_main.busy and self._is_busy_nudge(seg.text):
-                            self._log(f"[BUSY NUDGE DROP] 生成中のため催促をスキップ: [{spk}] {seg.text}")
-                            self._emit_chat("system", "判定", f"⏳ 生成中催促スルー: [{spk}] {seg.text}")
-                            continue
                         kept.append((spk, seg.text))
+                    if kept:
+                        # Keep the temporary duck through endpoint hold and LLM arbitration.
+                        self._cancel_partial_candidate_duck_timeout()
+                    else:
+                        self._release_partial_candidate_duck()
                     # Fast-path: _processor_loop may be blocked inside _confirm_subagent awaiting
                     # the user's yes/no, so resolve it here before queuing.
                     if kept:
@@ -430,6 +486,7 @@ class SpeechIoMixin:
                         decision = self._decide_subagent_confirm(spk0, combined, faces, is_manual=False)
                         if decision is not None:
                             self.tts.stop()
+                            self._release_partial_candidate_duck()
                             asyncio.create_task(self._resolve_subagent_confirm(decision, source=f"voice:{spk0}"))
                             return
                     # Do not answer on a short pause: wait until partials stop arriving.

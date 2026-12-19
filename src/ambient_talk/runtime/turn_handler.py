@@ -47,6 +47,7 @@ class TurnHandlerMixin:
         finally:
             if not self._inflight_utterance_tasks:
                 self._turn_active = False
+            self._release_partial_candidate_duck_if_idle()
             proc_ms = (time.monotonic() - started_at) * 1000.0
             if wait_ms is not None:
                 self._log(
@@ -146,6 +147,7 @@ class TurnHandlerMixin:
             # Only cancel the WAIT_MORE timer if the SAME speaker continued talking
             if self._wait_more_speaker == spk:
                 self._cancel_wait_more_timer()
+
         self._last_user_utterance_ts = time.monotonic()
 
         # Fast-path voice approval while a dangerous background tool call is waiting
@@ -435,10 +437,15 @@ class TurnHandlerMixin:
             else ""
         )
         interruption_note, interruption_snap = self._take_interruption_note()
+        reply_audio_pending = bool(self.tts.is_speaking or self.tts.has_pending)
+        response_pending = bool(
+            reply_audio_pending or getattr(self.claude_main, "busy", False)
+        )
         speaking_note = (
-            "※現在AIが返答を発話中です。最新発話が直前の発言の続き・言い換え・催促（聞いてる？等）であれば、"
-            "今の返答を最後まで話し切るために <silent/> を選んでください。\n"
-            if ai_speaking
+            "※直前のAI回答が生成中・再生中・再生待ちです。最新発話がその回答への確認・補足なのか、"
+            "回答を中断して応じるべき新しい発話なのかを、言葉の表面だけでなく会話文脈と視覚情報も参考に判断してください。"
+            "回答を続けるのが自然なら <silent/> を選び、新しい発話に応じるべきなら通常どおり返答してください。\n"
+            if response_pending
             else ""
         )
         speaker_context_line = self._format_speaker_context([u_spk for u_spk, _ in merged_lines], now_ts)
@@ -455,7 +462,9 @@ class TurnHandlerMixin:
             f"{interruption_note}"
             f"{self._permission_prompt_block()}"
             f"{self._report_offer_prompt_block()}"
-            f"AI発話中(ai_speaking): {ai_speaking} / 前回AI発話からの経過秒数: {sec_since_ai}\n"
+            f"AI発話中(ai_speaking): {ai_speaking} / AI回答音声の再生待ち(reply_audio_pending): {reply_audio_pending}"
+            f" / AI生成中(agent_busy): {bool(getattr(self.claude_main, 'busy', False))}"
+            f" / 前回AI発話からの経過秒数: {sec_since_ai}\n"
             f"{speaker_context_line}"
             f"{speaking_note}"
             f"{visual_context_block}"
@@ -486,7 +495,17 @@ class TurnHandlerMixin:
                     filler_task.cancel()
                 self._cancel_wait_more_timer()
                 self._pending_by_speaker.clear()
-                self.tts.stop()
+                # Keep a candidate duck through the reply that was already being generated.
+                # Release it only when this turn is replacing audio that was pending beforehand.
+                if reply_audio_pending:
+                    self._release_partial_candidate_duck()
+                snap = self.tts.stop()
+                self._remember_interruption(
+                    snap,
+                    source="new_turn",
+                    reason="new_turn",
+                    attach_note=False,
+                )
                 stopped_old_tts = True
             self.echo_guard.record_ai_speech(seg)
             self._log(f"  🤖 <speak> {seg}")
@@ -592,7 +611,7 @@ class TurnHandlerMixin:
         effective_spoken = [] if turn_skip_tts else res.spoken_segments
 
         if res.stop_tts:
-            self._remember_interruption(self.tts.stop(), source="stop_tts")
+            self._remember_interruption(self.tts.stop(), source="stop_tts", reason="stop_tts")
             self._log(f"[{ts}] ⏹️ 発話停止 (Direct {claude_ms:.0f}ms) | [{primary_spk}] {combined_raw}")
             decision_label = "DIRECT_STOP"
         elif res.is_wait and forced_action is None and next_merge_count < 2:
@@ -665,6 +684,10 @@ class TurnHandlerMixin:
                 self._last_ambient_sent_to_claude_ts = max(self._last_ambient_sent_to_claude_ts, now_ts)
                 if res.is_silent and not res.dispatched_tasks:
                     self._record_speaker_outcome({u_spk for u_spk, _ in merged_lines}, replied=False, now_ts=now_ts)
+                    if not turn_skip_tts:
+                        # The turn was background/ambiguous, so restore the answer it interrupted
+                        # instead of leaving a silently clipped sentence.
+                        await self._resume_interrupted_speech(interruption_snap)
                 self._log(f"[{ts}] 🤫 聞き流し (Direct {claude_ms:.0f}ms) | [{primary_spk}] {combined_raw} (faces={face_names})")
                 self._emit_chat("system", "判定", f"🤫 聞き流し: {combined_raw}")
                 decision_label = "DIRECT_PROACTIVE" if res.dispatched_tasks else "DIRECT_SILENT"

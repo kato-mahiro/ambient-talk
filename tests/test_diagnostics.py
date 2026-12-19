@@ -173,12 +173,12 @@ async def test_orchestrator_records_turn_echo_barge_in_and_tts_traces(tmp_path: 
             spoken_segments=["聞こえてるよ。"],
         )
     )
-    await orch._process_utterance("S1", "もしもし", True, None, None, queue_wait_ms=3.5)
+    await orch._process_utterance("S1", "もしもし", True, None, queue_wait_ms=3.5)
 
     # 2) Echo drop turn (right after TTS playback ended)
     orch.echo_guard.record_ai_speech("聞こえてるよ。")
     orch.tts._last_ended_at = time.monotonic()
-    await orch._process_utterance("S2", "聞こえてるよ。", False, None, None, queue_wait_ms=1.0)
+    await orch._process_utterance("S2", "聞こえてるよ。", False, None, queue_wait_ms=1.0)
 
     # 3) Barge-in stop event
     orch.tts.stop = lambda: SpeechInterruption("最初の文", "", 0.0, "残りの文")  # type: ignore[method-assign]

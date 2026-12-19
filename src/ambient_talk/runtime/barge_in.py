@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import random
 import time
 from collections.abc import Callable
@@ -32,13 +31,12 @@ class BargeInMixin:
         }
     )
 
-    _STOP_INTENT_WORDS = (
-        "ストップ", "すとっぷ", "止まって", "とまって", "止めて", "やめて", "待って", "まって",
-        "ちょっと待", "うるさい", "黙って", "だまって", "静かに",
-    )
+    def _evaluate_partial_duck(self, plain: str, faces_now: list[dict]) -> tuple[bool, str]:
+        """Decide whether partial speech should provisionally duck TTS, not stop it.
 
-    def _evaluate_partial_barge_in(self, plain: str, faces_now: list[dict]) -> tuple[bool, str]:
-        """Evaluate partial-STT barge-in and return `(should_stop, reason)`."""
+        Semantic interruption decisions are left to the main LLM after endpoint. Camera data
+        only adjusts the ducking threshold; it never filters the finalized utterance.
+        """
         if not getattr(self.settings, "barge_in_on_owner_mouth", True):
             return False, "disabled"
         norm = "".join(ch for ch in plain if ch.isalnum())
@@ -48,54 +46,60 @@ class BargeInMixin:
             self, norm, to_hiragana_reading(plain)
         ):
             return False, "backchannel_only"
-        # Own TTS picked up by STT (exact / prefix / contained, raw + kana) -> never stop for it.
+        # Own TTS picked up by STT (exact / prefix / contained, raw + kana) -> do not duck for it.
         guard = self.echo_guard
-        if guard.text_echo_similarity(plain, to_hiragana_reading(plain)) >= guard.similarity_threshold:
+        kana = to_hiragana_reading(plain)
+        if guard.text_echo_similarity(plain, kana) >= guard.similarity_threshold:
             return False, "echo_exact"
         # Fuzzy match (STT-garbled echo of what we are/were saying) for short partials.
         fuzzy_th = float(getattr(self.settings, "barge_in_echo_fuzzy_threshold", 0.72))
-        if fuzzy_th > 0 and len(norm) <= int(getattr(self.settings, "barge_in_echo_fuzzy_max_chars", 24)):
-            if guard.fuzzy_echo_similarity(plain, to_hiragana_reading(plain)) >= fuzzy_th:
-                return False, "echo_fuzzy"
-        # (b) calling the agent by name stops TTS even without face evidence.
-        aliases = [
-            a.strip()
-            for a in str(getattr(self.settings, "agent_aliases", "")).split(",")
-            if a.strip()
-        ]
-        wake = str(getattr(self.settings, "wake_word", "")).strip()
-        if wake:
-            aliases.append(wake)
-        if any(a in norm for a in aliases):
-            return True, "call_word"
-        # Grace period right after TTS starts: only the name (above) or a stop word may cut it off.
+        if (
+            fuzzy_th > 0
+            and len(norm) <= int(getattr(self.settings, "barge_in_echo_fuzzy_max_chars", 24))
+            and guard.fuzzy_echo_similarity(plain, kana) >= fuzzy_th
+        ):
+            return False, "echo_fuzzy"
+        # Suppress start-up echo without assigning any special meaning to the recognized words.
         grace = float(getattr(self.settings, "barge_in_grace_sec", 1.5))
         since = float(getattr(getattr(self, "tts", None), "speaking_since", 0.0) or 0.0)
         in_grace = grace > 0 and since > 0 and (time.monotonic() - since) < grace
-        # (c) a long enough utterance is treated as a real interruption (0 disables).
-        long_chars = int(getattr(self.settings, "barge_in_long_chars", 40))
-        if long_chars > 0 and len(norm) >= long_chars and not in_grace:
-            return True, "long_utterance"
-        # (a) owner's face visibly talking: short / camera-less / other-speaker partials never stop.
-        if not self._has_owner_face(faces_now, mouth_moving=True):
-            return False, "no_owner_mouth"
-        # Stop words need the owner's mouth too (background TV saying "待って" must not cut us off).
-        if any(w in norm for w in self._STOP_INTENT_WORDS):
-            return True, "stop_word"
         if in_grace:
             return False, "in_grace"
-        if len(norm) >= int(getattr(self.settings, "barge_in_min_chars", 4)):
-            return True, "owner_mouth_min_chars"
+        mode = str(getattr(self.settings, "barge_in_camera_mode", "threshold") or "threshold").strip().lower()
+        owner_mouth = mode != "ignore" and self._has_owner_face(faces_now, mouth_moving=True)
+        # Optional legacy mode gates only the temporary duck, never the LLM turn.
+        if mode == "gate" and not owner_mouth:
+            return False, "no_owner_mouth"
+        long_chars = int(getattr(self.settings, "barge_in_long_chars", 40))
+        if long_chars > 0 and len(norm) >= long_chars:
+            return True, "long_partial"
+        if mode == "ignore":
+            min_chars = int(getattr(self.settings, "barge_in_min_chars", 4))
+        else:
+            # "threshold" (and any unknown value) uses the camera only to adjust sensitivity.
+            min_chars = (
+                int(getattr(self.settings, "barge_in_min_chars", 4))
+                if owner_mouth
+                else int(getattr(self.settings, "barge_in_min_chars_no_face", 8))
+            )
+        if len(norm) >= min_chars:
+            return True, "owner_mouth_min_chars" if owner_mouth else "no_face_min_chars"
         return False, "too_short"
 
-    def _should_barge_in_on_partial(self, plain: str, faces_now: list[dict]) -> bool:
-        """Owner visibly talking over TTS -> stop right away (no endpoint / Claude wait).
+    def _should_duck_for_partial(self, plain: str, faces_now: list[dict]) -> bool:
+        should_duck, _reason = BargeInMixin._evaluate_partial_duck(self, plain, faces_now)
+        return should_duck
 
-        Requires the owner's face with LR-ASD mouth_moving, and ignores bare backchannels
-        ("うん", "なるほど") so the partial must grow into real speech first.
-        """
-        should_stop, _reason = BargeInMixin._evaluate_partial_barge_in(self, plain, faces_now)
-        return should_stop
+    def _response_pending(self) -> bool:
+        """True while the main agent is generating or TTS has queued/current response audio."""
+        main = getattr(self, "claude_main", None)
+        if main is not None and bool(getattr(main, "busy", False)):
+            return True
+        tts = getattr(self, "tts", None)
+        return bool(
+            tts is not None
+            and (getattr(tts, "is_speaking", False) or getattr(tts, "has_pending", False))
+        )
 
     _BACKCHANNEL_TOKENS = (
         "うん", "ううん", "はい", "ええ", "へえ", "へー", "へぇ", "ほう", "ほー", "ふーん", "ふうん", "ふむ",
@@ -184,21 +188,6 @@ class BargeInMixin:
             self._log(f"  💬 [FILLER:{cat}] {phrase}")
         return bool(phrase)
 
-    _BUSY_NUDGE_HINTS = (
-        "聞いてる", "きいてる", "聞こえてる", "きこえてる",
-        "どうした", "もしもし", "おーい", "おい", "ねえ", "ねぇ",
-        "反応", "大丈夫", "だいじょうぶ", "生きてる", "いきてる",
-    )
-
-    @classmethod
-    def _is_busy_nudge(cls, text: str) -> bool:
-        """True if text is a short 'are you listening?' nudge while the AI is already generating."""
-        norm = "".join(ch for ch in text if ch.isalnum())
-        if not norm or len(norm) > 18:
-            return False
-        kana = to_hiragana_reading(text)
-        return any(h in norm or h in kana for h in cls._BUSY_NUDGE_HINTS)
-
     def _is_backchannel_only(self, norm: str, kana: str) -> bool:
         """True if the partial (raw or kana) is just a run of short acknowledgements ("うんうんそうだね")."""
         max_chars = int(getattr(self.settings, "barge_in_backchannel_max_chars", 16))
@@ -218,22 +207,14 @@ class BargeInMixin:
                 return True
         return False
 
-    def _trigger_partial_barge_in(
+    def _remember_interruption(
         self,
-        plain: str,
+        snap: SpeechInterruption | None,
         *,
-        reason: str = "partial",
-        faces: list[dict] | None = None,
+        source: str,
+        reason: str = "",
+        attach_note: bool = True,
     ) -> None:
-        if self._partial_barge_task is not None and not self._partial_barge_task.done():
-            return
-        self._log(f"[BARGE-IN] オーナー発話を検知 (途中結果/{reason}) -> 即TTS停止: {plain[:30]}")
-        self._partial_barge_task = asyncio.create_task(
-            self.barge_in_stop(source="partial", reason=reason, partial_text=plain, faces=faces)
-        )
-
-
-    def _remember_interruption(self, snap: SpeechInterruption | None, *, source: str) -> None:
         """Keep what was actually voiced vs. left unsaid so the next Claude turn knows (once)."""
         # Defensive: ignore anything that is not a real snapshot (e.g. a stubbed/legacy stop()).
         if not isinstance(snap, SpeechInterruption) or not getattr(
@@ -241,10 +222,16 @@ class BargeInMixin:
         ):
             return
         try:
-            self._pending_interruption = snap
+            snap.source = source
+            snap.reason = reason
+            if attach_note:
+                self._pending_interruption = snap
             spoken = snap.spoken_text.strip()
             remaining = snap.remaining_text.strip()
-            self._log(f"[TTS PROGRESS] 中断({source}) 話した: {spoken[:60] or '(なし)'} / 未発話: {remaining[:60]}")
+            self._log(
+                f"[TTS PROGRESS] 中断({source}/{reason or '-'}) "
+                f"話した: {spoken[:60] or '(なし)'} / 未発話: {remaining[:60]}"
+            )
             # The dialogue history stored the full reply as if spoken; rewrite it to what was heard.
             key = "".join(remaining.split())
             for item in reversed(self._ai_dialogue_history):
@@ -278,6 +265,58 @@ class BargeInMixin:
         if snap is not None and self._pending_interruption is None:
             self._pending_interruption = snap
 
+    async def _resume_interrupted_speech(self, snap: SpeechInterruption | None) -> bool:
+        """Re-enqueue the unspoken remainder after a turn resolved to <silent/>.
+
+        This is the safety net for a playback stop that the LLM later judges unnecessary.
+        Explicit stops and direct user stop controls are never resumed.
+        """
+        if snap is None or not getattr(self.settings, "tts_resume_after_silent", True):
+            return False
+        if not isinstance(snap, SpeechInterruption):
+            return False
+        remaining = snap.remaining_text.strip()
+        if not remaining:
+            return False
+        max_age = float(getattr(self.settings, "tts_resume_max_age_sec", 30.0))
+        if max_age > 0 and (time.monotonic() - snap.created_at) > max_age:
+            return False
+        if str(getattr(snap, "reason", "") or "") in (
+            "stop_word",
+            "call_word",
+            "stop_tts",
+            "explicit_control",
+            "disabled",
+        ) or str(getattr(snap, "source", "") or "") == "stop_tts":
+            return False
+        tts = getattr(self, "tts", None)
+        if tts is None:
+            return False
+        if getattr(tts, "is_speaking", False) or getattr(tts, "has_pending", False):
+            return False
+        wait_quiet = getattr(self, "_wait_for_owner_quiet", None)
+        if callable(wait_quiet):
+            await wait_quiet()
+            if getattr(tts, "is_speaking", False) or getattr(tts, "has_pending", False):
+                return False
+        self.echo_guard.record_ai_speech(remaining)
+        self._log(f"[TTS RESUME] 中断した続きを再開: {remaining[:60]}")
+        emit_chat = getattr(self, "_emit_chat", None)
+        if callable(emit_chat):
+            emit_chat("ai", getattr(self.settings, "agent_name", "AI"), remaining)
+        await tts.enqueue(remaining)
+        self._last_ai_reply_ts = time.monotonic()
+        self._ai_dialogue_history.append(
+            {
+                "role": "ai",
+                "speaker_label": "AI",
+                "text": remaining,
+                "resumed": True,
+                "ts": self._last_ai_reply_ts,
+            }
+        )
+        return True
+
     async def barge_in_stop(
         self,
         *,
@@ -288,7 +327,11 @@ class BargeInMixin:
     ) -> None:
         """Immediately halt TTS playback and cancel any ongoing main Claude generation."""
         snap = self.tts.stop()
-        self._remember_interruption(snap, source=source)
+        self._remember_interruption(
+            snap,
+            source=source,
+            reason=reason or "explicit_control",
+        )
         cancelled = await self.claude_main.cancel_current()
         self._log(f"[BARGE-IN] 音声停止 (main_cancelled={cancelled})")
         tracer = getattr(self, "turn_tracer", None)

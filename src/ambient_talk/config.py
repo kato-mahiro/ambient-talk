@@ -112,14 +112,25 @@ class Settings(BaseSettings):
     tts_duck_gain: float = 0.2
     # Per-sentence loudness normalization of synthesized TTS PCM (RMS target, gain clamped 0.5-2.0).
     tts_normalize_enabled: bool = True
-    # Stop TTS immediately (on STT partials, before endpoint / Claude) when the owner's face is
-    # visible with mouth moving and the partial is neither an echo nor a bare backchannel.
+    # Master switch for provisional TTS ducking on STT partials while a reply is pending.
     barge_in_on_owner_mouth: bool = True
-    # Minimum normalized chars of a partial before it may stop TTS (stop-intent words bypass this).
+    # How camera evidence affects the provisional duck (never the later LLM decision):
+    #   "threshold" (default): lower text-length threshold with visible owner mouth.
+    #   "ignore": camera is not consulted (uses barge_in_min_chars).
+    #   "gate": legacy camera gate for ducking only; finalized utterances still reach the LLM.
+    barge_in_camera_mode: str = "threshold"
+    # Minimum normalized chars of a partial before it may temporarily duck TTS. env: BARGE_IN_MIN_CHARS
     barge_in_min_chars: int = 4
-    # A partial with at least this many normalized chars stops TTS even without owner-mouth
-    # evidence (stop/call words also bypass). 0 disables. env: BARGE_IN_LONG_CHARS
+    # Same threshold when the camera does not confirm the owner's mouth is moving.
+    # Raise this (e.g. 12) for fewer TV/radio false ducks; lower it for faster reactions.
+    # env: BARGE_IN_MIN_CHARS_NO_FACE
+    barge_in_min_chars_no_face: int = 8
+    # Long partials may trigger provisional duck regardless of camera. 0 disables.
+    # env: BARGE_IN_LONG_CHARS
     barge_in_long_chars: int = 40
+    # Safety timeout so a missing STT endpoint cannot leave playback ducked indefinitely.
+    # env: BARGE_IN_CANDIDATE_DUCK_TIMEOUT_SEC
+    barge_in_candidate_duck_timeout_sec: float = 8.0
     # Fuzzy self-echo guard for partials during TTS: a short partial whose kana/raw text is at least
     # this similar to recent AI speech (window-sliding ratio) never barges in. 0 disables.
     # env: BARGE_IN_ECHO_FUZZY_THRESHOLD / BARGE_IN_ECHO_FUZZY_MAX_CHARS
@@ -133,14 +144,19 @@ class Settings(BaseSettings):
     # turn resolves to "listen through", the model's <speak> is dropped before TTS and any queued
     # filler ack is discarded. Takes effect on the next app start. env: SKIP_BACKCHANNEL_TTS
     skip_backchannel_tts: bool = True
-    # For this many seconds after TTS starts speaking, only calling the agent's name or a clear
-    # stop word (with owner mouth) may stop it. 0 disables. env: BARGE_IN_GRACE_SEC
+    # For this many seconds after TTS starts, suppress provisional ducking to avoid start-up echo.
+    # 0 disables. env: BARGE_IN_GRACE_SEC
     barge_in_grace_sec: float = 1.5
     # Track per-clause TTS playback (done / playing / pending). After a barge-in or <stop_tts/>
     # the next Claude input gets a one-shot note of what was actually voiced vs. left unsaid.
     tts_progress_tracking_enabled: bool = True
     # Interruption notes older than this are dropped instead of being attached.
     tts_interruption_note_max_age_sec: float = 180.0
+    # After a real interruption, if the next turn resolves to <silent/> (e.g. background audio),
+    # resume the remaining unspoken part of the interrupted reply instead of losing it.
+    # env: TTS_RESUME_AFTER_SILENT / TTS_RESUME_MAX_AGE_SEC
+    tts_resume_after_silent: bool = True
+    tts_resume_max_age_sec: float = 30.0
 
     # Claude Code models, dedicated workspace, persistent session & PC access
     claude_main_model: str = "sonnet"

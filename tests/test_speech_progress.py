@@ -96,6 +96,7 @@ async def test_interruption_note_attached_once_to_next_claude_input(tmp_path: Pa
 
 def test_interruption_tracking_can_be_disabled(tmp_path: Path):
     settings = Settings(
+        _env_file=None,
         ai_gateway_api_key="",
         soniox_api_key="",
         claude_workspace_dir=str(tmp_path / "ws"),
@@ -112,6 +113,7 @@ def test_interruption_tracking_can_be_disabled(tmp_path: Path):
 
 def test_interruption_handles_malformed_data_safely(tmp_path: Path):
     settings = Settings(
+        _env_file=None,
         ai_gateway_api_key="",
         soniox_api_key="",
         claude_workspace_dir=str(tmp_path / "ws"),
@@ -128,3 +130,114 @@ def test_interruption_handles_malformed_data_safely(tmp_path: Path):
     note, popped = orch._take_interruption_note()
     assert note == ""
     assert popped is None
+
+
+@pytest.mark.asyncio
+async def test_resume_unspoken_remainder_after_silent(tmp_path: Path):
+    settings = Settings(
+        _env_file=None,
+        ai_gateway_api_key="",
+        soniox_api_key="",
+        claude_workspace_dir=str(tmp_path / "ws"),
+        stt_speak_quiet_sec=0,
+    )
+    orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False)
+    orch.tts.enqueue = AsyncMock()  # type: ignore[method-assign]
+    snap = SpeechInterruption(
+        "最初の文です。",
+        "途中の文です。",
+        0.5,
+        "最後の文です。",
+        reason="no_face_min_chars",
+        source="partial",
+    )
+
+    assert await orch._resume_interrupted_speech(snap) is True
+    orch.tts.enqueue.assert_awaited_once()
+    resumed = orch.tts.enqueue.await_args.args[0]
+    assert "最後の文です。" in resumed
+    assert orch._ai_dialogue_history[-1]["resumed"] is True
+
+
+@pytest.mark.asyncio
+async def test_resume_skips_explicit_stop_and_stale_interruption(tmp_path: Path):
+    settings = Settings(
+        _env_file=None,
+        ai_gateway_api_key="",
+        soniox_api_key="",
+        claude_workspace_dir=str(tmp_path / "ws"),
+        stt_speak_quiet_sec=0,
+    )
+    orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False)
+    orch.tts.enqueue = AsyncMock()  # type: ignore[method-assign]
+
+    stopped = SpeechInterruption("話した。", "", 0.0, "残り。", reason="stop_word", source="partial")
+    assert await orch._resume_interrupted_speech(stopped) is False
+
+    stale = SpeechInterruption("話した。", "", 0.0, "残り。", reason="no_face_min_chars")
+    stale.created_at -= 60.0
+    assert await orch._resume_interrupted_speech(stale) is False
+    assert orch.tts.enqueue.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_new_turn_marks_old_audio_as_unheard_without_queuing_stale_note(tmp_path: Path):
+    settings = Settings(
+        _env_file=None,
+        ai_gateway_api_key="",
+        soniox_api_key="",
+        claude_workspace_dir=str(tmp_path / "ws"),
+        stt_speak_quiet_sec=0,
+    )
+    orch = AmbientOrchestrator(settings, use_camera=False, use_mic=False)
+    snap = SpeechInterruption("最初の文です。", "途中の文です。", 0.5, "最後の文です。")
+    orch._ai_dialogue_history.append(
+        {"role": "ai", "speaker_label": "AI", "text": "最初の文です。途中の文です。最後の文です。"}
+    )
+
+    class _FakeTts:
+        available = False
+        is_speaking = True
+        has_pending = False
+        speaking_since = 0.0
+        last_ended_at = 0.0
+
+        def __init__(self) -> None:
+            self.enqueued: list[str] = []
+
+        def stop(self):
+            return snap
+
+        async def enqueue(self, text: str) -> None:
+            self.enqueued.append(text)
+
+        def unduck(self) -> None:
+            pass
+
+    fake_tts = _FakeTts()
+    orch.tts = fake_tts  # type: ignore[assignment]
+
+    async def _fake_send(prompt: str, *, silent_mode: bool = False, on_speak=None) -> ClaudeTurnResult:
+        if on_speak is not None:
+            await on_speak("新しい返事です。")
+        return ClaudeTurnResult(
+            session_id="s1",
+            full_text="<speak>新しい返事です。</speak>",
+            spoken_segments=["新しい返事です。"],
+        )
+
+    orch.claude_main.send = _fake_send  # type: ignore[method-assign]
+    await orch._handle_direct_utterance(
+        spk="S1",
+        raw_seg="ちょっと待って",
+        is_manual=False,
+        forced_action=None,
+        faces=[],
+        ai_speaking=True,
+        now_ts=time.monotonic(),
+    )
+
+    assert orch._pending_interruption is None
+    assert snap.reason == "new_turn"
+    assert orch._ai_dialogue_history[-3]["interrupted"] is True
+    assert "新しい返事です。" in fake_tts.enqueued

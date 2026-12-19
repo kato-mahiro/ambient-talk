@@ -169,6 +169,8 @@ class AmbientOrchestrator(
 
         self.mysql = MySQLStore(settings)
         self.echo_guard = EchoGuard()
+        self._partial_candidate_ducked = False
+        self._partial_candidate_duck_timer: asyncio.TimerHandle | None = None
         backend = settings.tts_backend.lower()
         if backend == "gateway" and settings.ai_gateway_api_key:
             tts_client: Any = GatewayTtsClient(
@@ -203,7 +205,7 @@ class AmbientOrchestrator(
             self._effective_tts_backend = "supertonic"
         self.tts = TtsPlayer(
             tts_client,
-            on_play_start=self.echo_guard.record_ai_speech,
+            on_play_start=self._on_tts_play_start,
             on_synth_done=self._on_tts_synth_done,
             normalize=settings.tts_normalize_enabled,
             track_progress=bool(getattr(settings, "tts_progress_tracking_enabled", True)),
@@ -365,7 +367,6 @@ class AmbientOrchestrator(
         self._speaker_stats: dict[str, dict[str, Any]] = {}
         self._last_dialogue_speaker: str | None = None
         self._last_dialogue_speaker_ts: float = 0.0
-        self._partial_barge_task: asyncio.Task[None] | None = None
         # Endpoint debounce: Soniox <end> fires on short pauses, so keep endpoint text until the
         # speaker has actually stopped (no new partial for stt_endpoint_hold_sec).
         self._endpoint_hold_task: asyncio.Task[None] | None = None
@@ -457,11 +458,15 @@ class AmbientOrchestrator(
             "stt_endpoint_hold_sec": getattr(s, "stt_endpoint_hold_sec", 0.9),
             "stt_speak_quiet_sec": getattr(s, "stt_speak_quiet_sec", 0.6),
             "barge_in_on_owner_mouth": getattr(s, "barge_in_on_owner_mouth", True),
+            "barge_in_camera_mode": getattr(s, "barge_in_camera_mode", "threshold"),
             "barge_in_min_chars": getattr(s, "barge_in_min_chars", 4),
+            "barge_in_min_chars_no_face": getattr(s, "barge_in_min_chars_no_face", 8),
+            "barge_in_candidate_duck_timeout_sec": getattr(s, "barge_in_candidate_duck_timeout_sec", 8.0),
             "barge_in_long_chars": getattr(s, "barge_in_long_chars", 40),
             "barge_in_grace_sec": getattr(s, "barge_in_grace_sec", 1.5),
             "barge_in_echo_fuzzy_threshold": getattr(s, "barge_in_echo_fuzzy_threshold", 0.72),
             "skip_backchannel_tts": getattr(s, "skip_backchannel_tts", True),
+            "tts_resume_after_silent": getattr(s, "tts_resume_after_silent", True),
             "asd_threshold": self.asd_threshold,
         }
 
@@ -469,6 +474,13 @@ class AmbientOrchestrator(
         items = list(self._recent_partials)
         self._recent_partials.clear()
         return items
+
+    def _on_tts_play_start(self, sentence: str) -> None:
+        self.echo_guard.record_ai_speech(sentence)
+        # A response may begin while the user's finalized utterance is waiting behind the
+        # current generation. Keep it softly ducked until the LLM has judged that utterance.
+        if self._partial_candidate_ducked:
+            self.tts.duck(float(getattr(self.settings, "tts_duck_gain", 0.2)))
 
     def _on_tts_synth_done(self, sentence: str, synth_ms: float, dur_sec: float) -> None:
         try:

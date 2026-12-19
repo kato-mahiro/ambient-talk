@@ -27,9 +27,11 @@ FAKE_CMD = f"{shlex.quote(sys.executable)} {shlex.quote(str(FAKE))}"
 def test_opencode_gets_ask_overlay():
     argv, env = build_agent_launch("opencode acp", base_env={})
     assert argv == ["opencode", "acp"]
-    rules = json.loads(env["OPENCODE_CONFIG_CONTENT"])["permissions"]
-    assert rules[0] == {"action": "*", "resource": "*", "effect": "ask"}
-    assert {"action": "read", "resource": "*.env", "effect": "deny"} in rules
+    permission = json.loads(env["OPENCODE_CONFIG_CONTENT"])["permission"]
+    assert permission["*"] == "ask"
+    assert permission["read"]["*.env"] == "deny"
+    assert permission["read"]["*.env.example"] == "allow"
+    assert permission["edit"]["*.env"] == "deny"
 
 
 def test_opencode_without_force_ask_is_refused():
@@ -224,9 +226,9 @@ def test_acp_main_selected(tmp_path, monkeypatch):
     orch = _orch(tmp_path, main_backend="acp", acp_command="opencode acp", acp_model="opencode-go/x")
     assert isinstance(orch.claude_main, AcpMainSession)
     assert orch.claude_main.model == "opencode-go/x"
-    assert orch.main_model_label == "acp:opencode-go/x"
-    rules = json.loads(orch.claude_main.env["OPENCODE_CONFIG_CONTENT"])["permissions"]
-    assert rules == [{"action": "*", "resource": "*", "effect": "deny"}]
+    assert orch.main_model_label == "opencode:opencode-go/x"
+    permission = json.loads(orch.claude_main.env["OPENCODE_CONFIG_CONTENT"])["permission"]
+    assert permission == {"*": "deny"}
     # acp_main_model overrides acp_model
     orch2 = _orch(tmp_path, main_backend="acp", acp_command="opencode acp", acp_model="a", acp_main_model="b")
     assert orch2.claude_main.model == "b"
@@ -263,8 +265,8 @@ def _logged(log):
 
 def test_opencode_main_gets_deny_all_overlay():
     _, env = build_agent_launch("opencode acp", base_env={}, overlay=opencode_no_tools_config())
-    rules = json.loads(env["OPENCODE_CONFIG_CONTENT"])["permissions"]
-    assert rules == [{"action": "*", "resource": "*", "effect": "deny"}]
+    permission = json.loads(env["OPENCODE_CONFIG_CONTENT"])["permission"]
+    assert permission == {"*": "deny"}
 
 
 def test_main_session_streams_speak_and_persists(tmp_path, monkeypatch):

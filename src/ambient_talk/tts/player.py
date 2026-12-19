@@ -107,11 +107,22 @@ class SpeechSegment:
 class SpeechInterruption:
     """Snapshot of an utterance cut off mid-way: what was voiced vs. left unsaid."""
 
-    def __init__(self, spoken: str, partial: str, partial_frac: float, unspoken: str) -> None:
+    def __init__(
+        self,
+        spoken: str,
+        partial: str,
+        partial_frac: float,
+        unspoken: str,
+        *,
+        reason: str = "",
+        source: str = "",
+    ) -> None:
         self.spoken = spoken
         self.partial = partial
         self.partial_frac = partial_frac
         self.unspoken = unspoken
+        self.reason = reason
+        self.source = source
         self.created_at = time.monotonic()
 
     @property
@@ -143,7 +154,8 @@ class SpeechInterruption:
             f"【前回のあなたの発話は割り込みで中断されました（{age}秒前）】\n"
             f"  実際に声に出した部分: {spoken}\n"
             f"  言えなかった残り: {remaining}\n"
-            "  ※残りは自動では読み直していません。今の話に必要なときだけ、要点を自然に言い直してください（同じ文をそのまま繰り返さない）。\n"
+            "  ※この発話が聞き流し（<silent/>）になった場合、残りは自動で再開することがあります。"
+            "応答する場合は、残りをそのまま繰り返さず、今の話に必要な要点だけ自然に言い直してください。\n"
         )
 
 
